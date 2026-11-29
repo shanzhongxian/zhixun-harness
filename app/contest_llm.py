@@ -10,8 +10,8 @@ DEFAULTS = {"action": "train", "epochs": 3, "learning_rate_scale": 1.0,
             "change_summary": "epochs 与学习率取基线默认值，不做额外改动。",
             "reason": "模型输出不可解析，回退到保守默认参数。", "source": "fallback"}
 
-_EPOCH_RANGE = (1, 4)
-_SCALE_RANGE = (0.5, 1.5)
+_EPOCH_RANGE = (1, 12)
+_SCALE_RANGE = (0.2, 4.0)
 
 
 def _prompt(context: Dict[str, Any]) -> str:
@@ -26,6 +26,10 @@ def _prompt(context: Dict[str, Any]) -> str:
     if previous.get("epochs") is not None:
         history_note += "上一轮实际使用：epochs=%s，learning_rate_scale=%s，主指标 %s。\n" % (
             previous.get("epochs"), previous.get("learning_rate_scale"), previous.get("metric_value"))
+    if context.get("stage_changed"):
+        history_note += "阶段已切换：本轮的数据分布与上一阶段不同，父检查点没在这个分布上验过，宁可多训几轮再比。\n"
+    if isinstance(rejections, int) and rejections > 0:
+        history_note += "放大步长优先于微调：连续被拒说明当前步长走不动，先试 epochs 6–12 或 learning_rate_scale 2.0–4.0。\n"
     return (
         "你是工业模型漂移自演化系统的决策器。本轮只做一次判断，不要解释过程。\n"
         "动作固定为 train：始终在平台提供的父检查点基础上继续训练，不新建模型、不使用外部数据。\n"

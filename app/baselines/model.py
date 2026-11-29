@@ -89,19 +89,50 @@ class Model:
         if any(np.any(value < 0) for value in self.second.values()):
             raise ValueError("invalid Adam second moment")
 
+    def condition_of(self, x):
+        """按前 3 个工况设定量就近归簇；没有工况表时返回 None。"""
+        conds = self.meta.get("conds")
+        if not isinstance(conds, dict):
+            return None
+        centers = np.asarray(conds.get("centers") or [], dtype=np.float64)
+        if centers.ndim != 2 or centers.shape[0] < 1 or x.shape[1] < centers.shape[1]:
+            return None
+        settings = x[:, :centers.shape[1]]
+        distance = ((settings[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+        return distance.argmin(axis=1)
+
     def normalized(self, x):
         if x.ndim != 2 or x.shape[1] != len(self.meta["paths"]) or not np.all(np.isfinite(x)):
             raise ValueError("invalid feature matrix")
-        return np.clip((x - self.mean) / self.scale, -10, 10)
+        atten = self.meta.get("atten")
+        if isinstance(atten, list) and len(atten) == x.shape[1]:
+            x = x * np.asarray(atten, dtype=np.float64)
+        index = self.condition_of(x)
+        if index is None:
+            return np.clip((x - self.mean) / self.scale, -10, 10)
+        # 多工况：每个簇各用自己的一组均值/方差，避免 6 种工况被同一套统计量拉平。
+        conds = self.meta["conds"]
+        mean = np.asarray(conds["mean"], dtype=np.float64)[index]
+        scale = np.asarray(conds["scale"], dtype=np.float64)[index]
+        scale[scale < 1e-12] = 1.0
+        return np.clip((x - mean) / scale, -10, 10)
 
     def forward(self, x):
         hidden = np.tanh(x @ self.params["w1"] + self.params["b1"])
         return hidden, hidden @ self.params["w2"] + self.params["b2"]
 
-    def fit(self, x, y, epochs):
+    def fit(self, x, y, epochs, sample_weight=None):
         if type(epochs) is not int or not 1 <= epochs <= 10000:
             raise ValueError("epochs must be between 1 and 10000")
         x = self.normalized(x)
+        weight = None
+        if sample_weight is not None:
+            weight = np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+            if weight.shape != (len(x),) or not np.all(np.isfinite(weight)) or np.any(weight < 0):
+                raise ValueError("sample weight must be finite and nonnegative")
+            if not float(weight.sum()) > 0:
+                raise ValueError("sample weight sums to zero")
+            weight = weight * (len(weight) / float(weight.sum()))
         if y.shape != (len(x),) or not len(x):
             raise ValueError("target shape mismatch")
         if self.meta["task"] == "regression":
@@ -149,8 +180,15 @@ class Model:
                     delta /= len(indices)
                 else:
                     error = logits[:, 0] - expected
-                    loss_sum += float(np.sum(error ** 2))
-                    delta = (2 * error / len(indices))[:, None]
+                    if weight is not None:
+                        batch_weight = weight[indices]
+                        loss_sum += float(np.sum(error ** 2 * batch_weight))
+                        delta = (2 * error * batch_weight / len(indices))[:, None]
+                    else:
+                        loss_sum += float(np.sum(error ** 2))
+                        delta = (2 * error / len(indices))[:, None]
+                if weight is not None and self.meta["task"] == "classification":
+                    delta *= weight[indices][:, None]
                 gradients = {"w2": hidden.T @ delta, "b2": delta.sum(axis=0)}
                 hidden_delta = (delta @ self.params["w2"].T) * (1 - z ** 2)
                 if mask is not None:
@@ -181,8 +219,17 @@ class Model:
         if self.meta["task"] == "classification":
             logits -= logits.max(axis=1, keepdims=True)
             result = np.exp(logits)
-            return result / result.sum(axis=1, keepdims=True)
-        return np.maximum(0, logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"])
+            result /= result.sum(axis=1, keepdims=True)
+            prior = self.meta.get("prior")
+            tau = float(self.meta.get("prior_tau", 0.0) or 0.0)
+            if isinstance(prior, list) and tau > 0 and len(prior) == result.shape[1]:
+                # 后验先验校正：少数类被系统性压低时，按先验的负幂次把它抬回来。
+                weights = np.asarray(prior, dtype=np.float64) ** (-tau)
+                result = result * weights[None, :]
+                result /= result.sum(axis=1, keepdims=True)
+            return result
+        offset = float(self.meta.get("offset", 0.0) or 0.0)
+        return np.maximum(0, logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"] - offset)
 
     def save(self, path):
         self.validate()

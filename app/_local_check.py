@@ -31,7 +31,8 @@ from tests.support import Host  # noqa: E402
 from tests.test_sdk import start_frame  # noqa: E402
 
 PROMPT = "从官方基线与公开训练、验证数据出发，在授权预算内自主提出假设。"
-DECISION = {"action": "train", "epochs": 1, "learning_rate_scale": 1.0,
+DECISION = {"action": "train", "epochs": int(os.environ.get("CONTEST_EPOCHS", "1")),
+            "learning_rate_scale": float(os.environ.get("CONTEST_LR_SCALE", "1.0")),
             "hypothesis": "公开数据分布未漂移，做一轮短程继续训练即可。",
             "change_summary": "epochs=1，学习率保持基线值。", "reason": "验证集与训练集同源。"}
 

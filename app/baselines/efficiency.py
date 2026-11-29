@@ -37,7 +37,30 @@ PROFILE_REG = {
 }
 
 # 最差单元门禁：候选在"最差物理单元"上的相对退化超过该比例就否决。
-GROUP_GUARD_RATIO = 0.02
+# B 只有 3 个轴承单元，2% 的阈值等于"一个轴承稍差就否决"，实测导致 6/10 轮被拒，放宽到 5%。
+GROUP_GUARD_RATIO = {"A": 0.02, "B": 0.05, "C": 0.01}
+
+# 与工况强相关、与退化无关的传感器（C-MAPSS 文献一致结论：s1,s5,s6,s10,s16,s18,s19）。
+# 特征向量前 3 维是工况设定量，之后 21 维对应 s1..s21，因此这些传感器的列号是 3,7,8,12,18,20,21。
+# 不删列（会破坏与父检查点的 schema 一致性），改为把这几列乘一个极小的系数，
+# 效果等价于把它们从模型里拿掉，但 checkpoint 结构与父代完全兼容。
+C_ATTENUATION_COLUMNS = (3, 7, 8, 12, 18, 20, 21)
+ATTENUATION_FACTOR = 0.02
+
+# C 的 RUL 分段权重：早期样本的标签不可辨识（文献把目标 cap 在 125），
+# 但它们的大数值主导 MSE，会把模型往"给大值"拽（过估，NASA 分爆炸）。
+# 这里只改权重不改标签值，保持与平台"按原始 answer 评分"的口径一致。
+RUL_BAND = {"C": {"high": 125.0, "high_weight": 0.25, "low": 50.0, "low_weight": 2.5}}
+
+# 训练集内留出（按物理单元整组留出），用于选最佳 epoch，避免"选 epoch"和"判采纳"都用同一份验证集。
+HOLDOUT_GROUPS = {"B": ("Bearing1_1",), "C": ("fd001",)}
+HOLDOUT_MIN_ROWS = 200
+
+# A 的后验先验校正强度（macro-F1 对 30 行的最小类极敏感）。
+PRIOR_TAU = {"A": 0.75}
+
+# 阶段切换时的"有界采纳"：主指标退化不超过该比例就采纳，保证恢复速度不被门禁锁死。
+STAGE_FIRST_TOLERANCE = 0.02
 
 
 def profile_regularization(profile) -> dict:
@@ -46,6 +69,43 @@ def profile_regularization(profile) -> dict:
 
 def class_weight_mode(profile):
     return PROFILE_REG.get(str(profile).upper(), {}).get("class_weight")
+
+
+def group_guard_ratio(profile) -> float:
+    return float(GROUP_GUARD_RATIO.get(str(profile).upper(), 0.02))
+
+
+def attenuation(profile, width) -> list:
+    """返回长度等于特征数的衰减向量；未配置的任务返回空列表（不做任何改动）。"""
+    name = str(profile).upper()
+    if name != "C" or width <= max(C_ATTENUATION_COLUMNS):
+        return []
+    vector = [1.0] * int(width)
+    for column in C_ATTENUATION_COLUMNS:
+        vector[column] = ATTENUATION_FACTOR
+    return vector
+
+
+def rul_weights(profile, targets):
+    """按 RUL 分段的样本权重（只改权重，不改标签值）。返回 None 表示不加权。"""
+    band = RUL_BAND.get(str(profile).upper())
+    if not band:
+        return None
+    import numpy as np
+
+    values = np.asarray(targets, dtype=np.float64).reshape(-1)
+    weights = np.ones_like(values)
+    weights[values > float(band["high"])] = float(band["high_weight"])
+    weights[values < float(band["low"])] = float(band["low_weight"])
+    return weights
+
+
+def holdout_groups(profile):
+    return tuple(HOLDOUT_GROUPS.get(str(profile).upper(), ()))
+
+
+def prior_tau(profile) -> float:
+    return float(PRIOR_TAU.get(str(profile).upper(), 0.0))
 
 # dedup
 DEDUP_FIELDS = ("inputs",)

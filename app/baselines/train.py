@@ -76,6 +76,105 @@ def balanced_weights(targets, classes):
     return weights / weights.mean()
 
 
+def _condition_table(x, atten):
+    """按前 3 个工况设定量把样本归簇，返回每簇的 center/mean/scale（最多 6 簇）。
+
+    FD002/FD004 只取 6 组离散的设定量组合，因此按四舍五入后的三元组分组既精确又便宜，
+    不需要迭代 k-means。统计量随 checkpoint 落盘，推理期按样本自带的设定量查表。
+    """
+    settings = x[:, :3]
+    keys = np.round(settings, 6)
+    unique, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+    if len(unique) < 2:
+        return None
+    if len(unique) > 12:
+        order = np.argsort(-counts)[:12]
+        keep = np.zeros(len(unique), dtype=bool)
+        keep[order] = True
+        remap = -np.ones(len(unique), dtype=np.int64)
+        remap[keep] = np.arange(int(keep.sum()))
+        inverse = remap[inverse]
+        inverse[inverse < 0] = 0
+    else:
+        inverse = inverse.astype(np.int64)
+    values = x * np.asarray(atten, dtype=np.float64) if atten else x
+    clusters = int(inverse.max()) + 1
+    centers, means, scales = [], [], []
+    for cluster in range(clusters):
+        mask = inverse == cluster
+        if not np.any(mask):
+            centers.append([0.0, 0.0, 0.0]); means.append([0.0] * x.shape[1]); scales.append([1.0] * x.shape[1])
+            continue
+        subset = values[mask]
+        centers.append([round(float(v), 6) for v in settings[mask].mean(axis=0)])
+        means.append([float(v) for v in subset.mean(axis=0)])
+        spread = subset.std(axis=0)
+        spread[spread < 1e-12] = 1.0
+        scales.append([float(v) for v in spread])
+    return {"centers": centers, "mean": means, "scale": scales, "clusters": clusters}
+
+
+def _holdout_split(profile, ids):
+    """按物理单元整组留出训练集的一部分，用于选 epoch（不让验证集既选 epoch 又判采纳）。"""
+    tokens = efficiency.holdout_groups(profile)
+    if not tokens:
+        return None
+    groups = np.asarray([str(group_key(identity, profile)) for identity in ids], dtype=object)
+    mask = np.zeros(len(ids), dtype=bool)
+    for token in tokens:
+        mask |= np.asarray([token in str(name) for name in groups], dtype=bool)
+    if int(mask.sum()) < efficiency.HOLDOUT_MIN_ROWS or int((~mask).sum()) < 500:
+        return None
+    return mask
+
+
+def _fit_offset(model, validation, direction):
+    """反过估校准：只用验证集残差的中位数的一半，且必须真的降低验证误差才采纳。"""
+    if model.meta["task"] != "regression":
+        return None
+    predicted = model.predict(validation["x"])
+    error = predicted - np.asarray(validation["y"], dtype=np.float64)
+    baseline = float(np.sqrt(np.mean(error ** 2)))
+    step = 0.5 * float(np.median(error))
+    limit = 0.05 * float(model.meta["target_scale"])
+    step = max(-limit, min(limit, step))
+    total = float(model.meta.get("offset", 0.0) or 0.0) + step
+    ceiling = 0.08 * float(model.meta["target_scale"])
+    if abs(total) > ceiling:
+        total = ceiling if total > 0 else -ceiling
+        step = total - float(model.meta.get("offset", 0.0) or 0.0)
+    if abs(step) < 1e-9:
+        return None
+    model.meta["offset"] = float(model.meta.get("offset", 0.0) or 0.0) + step
+    refined = model.predict(validation["x"])
+    candidate = float(np.sqrt(np.mean((refined - np.asarray(validation["y"], dtype=np.float64)) ** 2)))
+    if not candidate < baseline * 0.999:
+        model.meta["offset"] = float(model.meta.get("offset", 0.0) or 0.0) - step
+        return None
+    return {"step": round(step, 6), "rmse_before": round(baseline, 6), "rmse_after": round(candidate, 6)}
+
+
+def _fit_prior(model, train, validation):
+    """少数类后验先验校正：只有它真的把验证集 macro-F1 抬上去才保留。"""
+    tau = efficiency.prior_tau(model.meta.get("profile", ""))
+    if model.meta["task"] != "classification" or tau <= 0:
+        return None
+    counts = np.bincount(np.asarray(train["y"], dtype=np.int64), minlength=len(model.meta["classes"])).astype(np.float64)
+    counts[counts == 0] = 1.0
+    prior = counts / counts.sum()
+    model.meta.pop("prior_tau", None)
+    before = metrics(model, validation).get("macro_f1")
+    model.meta["prior"] = [float(v) for v in prior]
+    model.meta["prior_tau"] = float(tau)
+    after = metrics(model, validation).get("macro_f1")
+    if not isinstance(before, float) or not isinstance(after, float) or after <= before:
+        model.meta.pop("prior", None)
+        model.meta.pop("prior_tau", None)
+        return None
+    return {"tau": float(tau), "macro_f1_before": round(before, 6), "macro_f1_after": round(after, 6)}
+
+
+
 def train_run(profile, train_path, validation_path, output, *, resume, epochs=None,
               learning_rate=None, batch_size=None, seed=None, stage_id="baseline",
               label_provenance=None, primary_metric=None, deadline=None, efficiency_meta=None):
@@ -134,6 +233,16 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
         model.meta["learning_rate"] = learning_rate
     if batch_size is not None:
         model.meta["batch_size"] = batch_size
+    # 传感器软裁剪（C）：与工况强相关、与退化无关的 7 路信号衰减到 0.02，
+    # 列不进不出，checkpoint 与父代 schema 完全兼容。
+    atten = efficiency.attenuation(config["profile"], len(train["paths"]))
+    if atten:
+        model.meta["atten"] = atten
+    # 多工况归一化（C）：父代没有工况表时算一次，之后随 checkpoint 继承。
+    if config["profile"] == "C" and not isinstance(model.meta.get("conds"), dict):
+        table = _condition_table(train["x"], atten)
+        if table:
+            model.meta["conds"] = table
     model.validate()
     count = config["epochs"] if epochs is None else epochs
     if type(count) is not int or not 1 <= count <= 10000:
@@ -148,9 +257,23 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     worst_before = worst_group(groups_before, direction)
     if config["task"] == "classification" and efficiency.class_weight_mode(config["profile"]) == "balanced":
         model.class_weight = balanced_weights(train["y"], config.get("classes") or [])
+    sample_weight = efficiency.rul_weights(config["profile"], train["y"]) if config["task"] == "regression" else None
+    holdout_mask = _holdout_split(config["profile"], train["ids"])
+    fit_x, fit_y, fit_w = train["x"], train["y"], sample_weight
+    hold_ids = hold_x = hold_y = None
+    if holdout_mask is not None:
+        fit_x, fit_y = fit_x[~holdout_mask], fit_y[~holdout_mask]
+        if fit_w is not None:
+            fit_w = fit_w[~holdout_mask]
+        hold_ids = [train["ids"][i] for i in np.flatnonzero(holdout_mask)]
+        hold_x, hold_y = train["x"][holdout_mask], train["y"][holdout_mask]
     reg_meta = {"dropout": float(model.meta.get("dropout", 0.0) or 0.0),
                 "weight_decay": float(model.meta.get("weight_decay", 0.0) or 0.0),
-                "class_weight": efficiency.class_weight_mode(config["profile"])}
+                "class_weight": efficiency.class_weight_mode(config["profile"]),
+                "sample_weight": bool(sample_weight is not None),
+                "holdout_rows": 0 if holdout_mask is None else int(holdout_mask.sum()),
+                "conditions": int(model.meta.get("conds", {}).get("clusters", 0)) if isinstance(model.meta.get("conds"), dict) else 0,
+                "attenuated": len(efficiency.C_ATTENUATION_COLUMNS) if atten else 0}
     started = time.monotonic()
     records = []
     best_model = None
@@ -173,14 +296,16 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
         if count >= 2 and len(records) == count - 1:
             model.meta["learning_rate"] = base_lr * efficiency.COOLDOWN_FACTOR
         epoch_started = time.monotonic()
-        loss = model.fit(train["x"], train["y"], 1)[0]
+        loss = model.fit(fit_x, fit_y, 1, sample_weight=fit_w)[0]
         current = metrics(model, validation)
+        hold = metrics(model, {"ids": hold_ids, "x": hold_x, "y": hold_y}) if holdout_mask is not None else None
         epoch_seconds.append(round(time.monotonic() - epoch_started, 6))
         records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
-                        "validation": current})
-        value = current.get(metric_name)
+                        "validation": current, "holdout": hold})
+        source = hold if hold is not None else current
+        value = source.get(metric_name)
         if not isinstance(value, float):
-            value = current.get("rmse") if isinstance(current.get("rmse"), float) else None
+            value = source.get("rmse") if isinstance(source.get("rmse"), float) else None
         if value is not None and (best_model is None or direction * (value - best_value) > 0):
             best_model, best_validation, best_epoch, best_value = copy.deepcopy(model), current, model.meta["epochs"], value
         if abort_on and value is not None:
@@ -199,6 +324,8 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     saved_steps, saved_epochs = best_model.meta["steps"], best_model.meta["epochs"]
     model = best_model
     model.meta["learning_rate"] = base_lr
+    calibration = {"offset": _fit_offset(model, validation, direction),
+                   "prior": _fit_prior(model, train, validation)}
     groups_after = group_metrics(model, validation, validation_groups, metric_name)
     worst_after = worst_group(groups_after, direction)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -223,9 +350,9 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
                   "validation_by_epoch": [record["validation"] for record in records],
                   "loss_by_epoch": [record["loss"] for record in records],
                   "efficiency": {**(efficiency_meta or {}), "epoch_seconds": epoch_seconds,
-                                 "train_rows_used": len(train["ids"]),
+                                 "train_rows_used": len(fit_x),
                                  "cooldown_applied": bool(count >= 2 and len(records) >= 2),
-                                 "regularization": reg_meta},
+                                 "regularization": reg_meta, "calibration": calibration},
                   "group_metric": {"metric": metric_name, "n_groups": len(groups_after),
                                    "worst_before": worst_before, "worst_after": worst_after,
                                    "per_group_before": groups_before, "per_group_after": groups_after},

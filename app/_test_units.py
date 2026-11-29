@@ -56,7 +56,7 @@ class _Round:
 def test_decide_clamps_and_falls_back():
     plan, call_id = contest_llm.decide(_Round('{"action":"train","epochs":99,"learning_rate_scale":9}'), {})
     assert call_id == "call-1"
-    assert plan["epochs"] == 4 and plan["learning_rate_scale"] == 1.5 and plan["source"] == "model"
+    assert plan["epochs"] == 12 and plan["learning_rate_scale"] == 4.0 and plan["source"] == "model"
     plan, _ = contest_llm.decide(_Round("我觉得可以训练"), {})
     assert plan["action"] == "train" and plan["source"] == "fallback" and plan["epochs"] == 3
     plan, _ = contest_llm.decide(_Round('{"action":"no_op"}'), {})

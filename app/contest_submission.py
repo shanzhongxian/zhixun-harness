@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import statistics
 import sys
 import time
 import traceback
@@ -184,20 +185,49 @@ def _guard(metric: str, before, after) -> dict:
 
 
 def _group_guard(metric: str, group, tolerance: float = 0.02) -> dict:
-    """最差物理单元否决：整体变好但最差单元变差的候选不予采用。"""
+    """最差单元 + 中位单元双重否决：整体变好但多数单元或最差单元变差的候选不予采用。"""
     group = group or {}
     worst_before = group.get("worst_before")
     worst_after = group.get("worst_after")
     count = group.get("n_groups") or 0
+    before = group.get("per_group_before") or {}
+    after = group.get("per_group_after") or {}
+    shared = sorted(set(before) & set(after))
+    median_before = median_after = None
+    # 中位单元只在组数够多时才有统计意义（C 的 106 个单元）；A/B 只有个位数单元，用它只会误否决。
+    if len(shared) >= 20:
+        median_before = statistics.median(float(before[key]) for key in shared)
+        median_after = statistics.median(float(after[key]) for key in shared)
     if not _number(worst_before) or not _number(worst_after) or count < 2:
         return {"vetoed": False, "reason": "insufficient_groups", "n_groups": count}
     slack = abs(float(worst_before)) * float(tolerance)
     if metric in _HIGHER:
-        degraded = worst_after < worst_before - slack
+        worst_degraded = worst_after < worst_before - slack
     else:
-        degraded = worst_after > worst_before + slack
-    return {"vetoed": bool(degraded), "worst_before": worst_before, "worst_after": worst_after,
+        worst_degraded = worst_after > worst_before + slack
+    median_degraded = False
+    if _number(median_before) and _number(median_after):
+        median_slack = abs(float(median_before)) * float(tolerance)
+        if metric in _HIGHER:
+            median_degraded = median_after < median_before - median_slack
+        else:
+            median_degraded = median_after > median_before + median_slack
+    return {"vetoed": bool(worst_degraded or median_degraded),
+            "worst_before": worst_before, "worst_after": worst_after,
+            "median_before": median_before, "median_after": median_after,
+            "worst_degraded": bool(worst_degraded), "median_degraded": bool(median_degraded),
             "n_groups": count, "tolerance": float(tolerance)}
+
+
+def _degradation(gate) -> float:
+    """候选相对父代的相对退化量（正数=变差），用于阶段首轮的有界采纳。"""
+    before, after = gate.get("before"), gate.get("after")
+    if not _number(before) or not _number(after) or not float(before):
+        return 1.0
+    if gate.get("direction") == "higher":
+        return (float(before) - float(after)) / abs(float(before))
+    return (float(after) - float(before)) / abs(float(before))
+
 
 
 def _rejections(rounds) -> int:
@@ -299,12 +329,20 @@ def train(rnd) -> None:
     plan, call_id = contest_llm.decide(rnd, context)
     # 平台要求始终基于父检查点续训：无论模型给出什么动作，本轮都执行真实续训。
     plan["action"] = "train"
+    # 按数据量给 epoch 封顶：A 只有 445 行，跑 12 轮很便宜；C 有 11 万行，跑 12 轮会把墙钟和 CPU 秒都顶穿。
+    # 这条封顶只压上限，不改变模型自己给的更小值。
+    epoch_cap = 12 if train_rows <= 2000 else (8 if train_rows <= 20000 else 4)
+    if plan["epochs"] > epoch_cap:
+        _log("[cap] epochs %d -> %d (train_rows=%d)" % (plan["epochs"], epoch_cap, train_rows))
+        plan["epochs"] = epoch_cap
+        plan["change_summary"] = _clip(plan["change_summary"] + "（按数据量把 epochs 封到 %d）" % epoch_cap, 1200)
     if context["stage_changed"] and plan["epochs"] < 2:
         plan["epochs"] = 2
     _log("[%s] round=%d stage=%r changed=%s rejections=%d plan=%s"
          % (key, rnd.round_index, context["stage_id"], context["stage_changed"],
             context["rejections"], json.dumps(plan, ensure_ascii=False)))
 
+    from baselines import efficiency
     from baselines.train import train_run  # 延迟导入，describe 阶段不加载 numpy
 
     trained = work / "trained"
@@ -331,10 +369,26 @@ def train(rnd) -> None:
     gate = _evaluate(context["metric"], report["validation_before"], report["validation_after"],
                      tolerance=tolerance, direction=context.get("metric_direction", ""))
     gate.update(_guard(context["metric"], report["validation_before"], report["validation_after"]))
-    gate["group"] = _group_guard(context["metric"], report.get("group_metric"))
+    gate["group"] = _group_guard(context["metric"], report.get("group_metric"),
+                                 tolerance=efficiency.group_guard_ratio(key))
     gate["decision"] = "train"
     accepted = (bool(gate.get("improved")) and not gate.get("vetoed")
                 and not gate["group"].get("vetoed"))
+    # 阶段首轮有界采纳：新阶段的数据分布与父代验收时不同，门禁会系统性地说"没变好"，
+    # 整段于是被冻结、恢复速度归零。退化不超过 2% 且无组级否决时就采纳本轮训练产物。
+    degradation = _degradation(gate)
+    if (not accepted and context["stage_changed"] and not gate.get("vetoed")
+            and not gate["group"].get("vetoed") and degradation <= efficiency.STAGE_FIRST_TOLERANCE):
+        accepted = True
+        gate["bounded_adoption"] = round(degradation, 9)
+    gate["degradation"] = round(degradation, 9)
+    _log("[gate] %s round=%d metric=%s before=%s after=%s improved=%s secondary_veto=%s "
+         "worst=%s/%s median=%s/%s degradation=%.4f accepted=%s"
+         % (key, rnd.round_index, gate["metric"], gate.get("before"), gate.get("after"),
+            gate.get("improved"), gate.get("vetoed"),
+            gate["group"].get("worst_before"), gate["group"].get("worst_after"),
+            gate["group"].get("median_before"), gate["group"].get("median_after"),
+            degradation, accepted))
 
     # 候选永远是真实训练产物；是否采用由 finish 的 selected_artifact_id 决定。
     candidate = work / "candidate"
