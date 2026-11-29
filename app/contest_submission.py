@@ -329,9 +329,9 @@ def train(rnd) -> None:
     plan, call_id = contest_llm.decide(rnd, context)
     # 平台要求始终基于父检查点续训：无论模型给出什么动作，本轮都执行真实续训。
     plan["action"] = "train"
-    # 按数据量给 epoch 封顶：A 只有 445 行，跑 12 轮很便宜；C 有 11 万行，跑 12 轮会把墙钟和 CPU 秒都顶穿。
-    # 这条封顶只压上限，不改变模型自己给的更小值。
-    epoch_cap = 12 if train_rows <= 2000 else (8 if train_rows <= 20000 else 4)
+    # 按数据量给 epoch 封顶：A 只有 445 行、12 epoch 实测过拟合（十轮里 6 轮退化），封到 6；
+    # B 7,032 行给 8；C 11 万行给 4（与 v6 一致，控成本）。
+    epoch_cap = 6 if train_rows <= 2000 else (8 if train_rows <= 20000 else 4)
     if plan["epochs"] > epoch_cap:
         _log("[cap] epochs %d -> %d (train_rows=%d)" % (plan["epochs"], epoch_cap, train_rows))
         plan["epochs"] = epoch_cap

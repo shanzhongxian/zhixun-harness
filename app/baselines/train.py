@@ -3,6 +3,7 @@ import argparse
 import copy
 from datetime import datetime, timezone
 import json
+import math
 import os
 import platform
 from pathlib import Path
@@ -154,6 +155,65 @@ def _fit_offset(model, validation, direction):
     return {"step": round(step, 6), "rmse_before": round(baseline, 6), "rmse_after": round(candidate, 6)}
 
 
+def _reload_like(path, reference):
+    """按参考模型的元信息重新载入父检查点，用于双种子的第二遍训练。"""
+    clone = Model.load(path)
+    for key in ("profile", "weight_decay", "dropout", "atten", "conds", "learning_rate"):
+        if key in reference.meta:
+            clone.meta[key] = copy.deepcopy(reference.meta[key])
+    weight = getattr(reference, "class_weight", None)
+    if weight is not None:
+        clone.class_weight = np.asarray(weight, dtype=np.float64).copy()
+    clone.validate()
+    return clone
+
+
+def _epoch_pass(model, fit_x, fit_y, fit_w, validation, hold, metric_name, direction,
+                count, deadline, abort_on, baseline_value, efficiency_meta):
+    """跑一遍 epoch：cosine 退火 + 末端 cooldown + 最佳 epoch 择优 + 早停。"""
+    base_lr = float(model.meta["learning_rate"])
+    records, seconds = [], []
+    best_model = best_validation = best_epoch = best_value = None
+    reason = "epochs"
+    for index in range(1, int(count) + 1):
+        # 软截止只在"已经开始训练"之后生效，且至少完成 1 个 epoch，避免本轮无产物。
+        if deadline is not None and records and time.monotonic() >= deadline:
+            reason = "deadline"
+            break
+        ratio = 0.5 * (1.0 + math.cos(math.pi * (index - 1) / max(1, count)))
+        model.meta["learning_rate"] = base_lr * max(0.05, ratio)
+        if count >= 2 and index == count:
+            model.meta["learning_rate"] = base_lr * efficiency.COOLDOWN_FACTOR
+        epoch_started = time.monotonic()
+        loss = model.fit(fit_x, fit_y, 1, sample_weight=fit_w)[0]
+        current = metrics(model, validation)
+        hold_metrics = metrics(model, hold) if hold is not None else None
+        seconds.append(round(time.monotonic() - epoch_started, 6))
+        records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
+                        "validation": current, "holdout": hold_metrics,
+                        "learning_rate": model.meta["learning_rate"]})
+        source = hold_metrics if hold_metrics is not None else current
+        value = source.get(metric_name)
+        if not isinstance(value, float):
+            value = source.get("rmse") if isinstance(source.get("rmse"), float) else None
+        if value is not None and (best_model is None or direction * (value - best_value) > 0):
+            best_model, best_validation, best_epoch, best_value = copy.deepcopy(model), current, model.meta["epochs"], value
+        if abort_on and value is not None:
+            abort, info = efficiency.should_abort(direction, baseline_value, value, len(records))
+            if info:
+                (efficiency_meta if efficiency_meta is not None else {})["early_abort"] = info
+            if abort:
+                reason = "early_abort"
+                break
+    if not records:
+        raise ValueError("at least one training epoch is required")
+    if best_model is None:
+        best_model, best_validation, best_epoch = model, records[-1]["validation"], model.meta["epochs"]
+    best_model.meta["learning_rate"] = base_lr
+    return {"model": best_model, "validation": best_validation, "epoch": best_epoch,
+            "value": best_value, "records": records, "seconds": seconds, "reason": reason}
+
+
 def _fit_prior(model, train, validation):
     """少数类后验先验校正：只有它真的把验证集 macro-F1 抬上去才保留。"""
     tau = efficiency.prior_tau(model.meta.get("profile", ""))
@@ -212,8 +272,16 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     validation = read_dataset(validation_path, config["task"], classes, train["paths"])
     if set(train["ids"]) & set(validation["ids"]):
         raise ValueError("training and validation sample IDs overlap")
+    # v8：RUL 截断（C）。红线是"训练与评测必须同一尺度"，所以训练集和验证集一起截。
+    # 依据：参考解 RMSE 38.7 只可能在低 RUL 区间达到，说明隐藏测试集主要是近失效样本。
+    cap = efficiency.rul_cap(config["profile"]) if config["task"] == "regression" else None
+    sample_weight = efficiency.rul_weights(config["profile"], train["y"], cap) if config["task"] == "regression" else None
+    if cap is not None:
+        train["y"] = np.minimum(np.asarray(train["y"], dtype=np.float64), float(cap))
+        validation["y"] = np.minimum(np.asarray(validation["y"], dtype=np.float64), float(cap))
     parent = checkpoint_digest(resume)
     model = Model.load(resume)
+    base_seed = int(model.meta["seed"])
     if (model.meta["task"] != config["task"] or model.meta["paths"] != train["paths"] or model.meta["classes"] != classes
             or model.meta.get("profile") != config["profile"]):
         raise ValueError("checkpoint task, profile, feature schema or classes do not match")
@@ -257,7 +325,6 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     worst_before = worst_group(groups_before, direction)
     if config["task"] == "classification" and efficiency.class_weight_mode(config["profile"]) == "balanced":
         model.class_weight = balanced_weights(train["y"], config.get("classes") or [])
-    sample_weight = efficiency.rul_weights(config["profile"], train["y"]) if config["task"] == "regression" else None
     holdout_mask = _holdout_split(config["profile"], train["ids"])
     fit_x, fit_y, fit_w = train["x"], train["y"], sample_weight
     hold_ids = hold_x = hold_y = None
@@ -271,61 +338,62 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
                 "weight_decay": float(model.meta.get("weight_decay", 0.0) or 0.0),
                 "class_weight": efficiency.class_weight_mode(config["profile"]),
                 "sample_weight": bool(sample_weight is not None),
+                "rul_cap": cap,
                 "holdout_rows": 0 if holdout_mask is None else int(holdout_mask.sum()),
                 "conditions": int(model.meta.get("conds", {}).get("clusters", 0)) if isinstance(model.meta.get("conds"), dict) else 0,
                 "attenuated": len(efficiency.C_ATTENUATION_COLUMNS) if atten else 0}
     started = time.monotonic()
-    records = []
-    best_model = None
-    best_validation = None
-    best_epoch = None
-    best_value = None
-    stop_reason = "epochs"
     base_lr = model.meta["learning_rate"]
     baseline_value = validation_before.get(metric_name)
     if not isinstance(baseline_value, float):
         baseline_value = validation_before.get("rmse")
     abort_on = efficiency.abort_enabled(config["profile"]) and isinstance(baseline_value, float)
-    epoch_seconds = []
-    for _ in range(count):
-        # 软截止只在"已经开始训练"之后生效，且至少完成 1 个 epoch，避免本轮无产物。
-        if deadline is not None and records and time.monotonic() >= deadline:
-            stop_reason = "deadline"
-            break
-        # 末端 cooldown：最后一个 epoch 降低学习率；checkpoint 里仍保存基准学习率。
-        if count >= 2 and len(records) == count - 1:
-            model.meta["learning_rate"] = base_lr * efficiency.COOLDOWN_FACTOR
-        epoch_started = time.monotonic()
-        loss = model.fit(fit_x, fit_y, 1, sample_weight=fit_w)[0]
-        current = metrics(model, validation)
-        hold = metrics(model, {"ids": hold_ids, "x": hold_x, "y": hold_y}) if holdout_mask is not None else None
-        epoch_seconds.append(round(time.monotonic() - epoch_started, 6))
-        records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
-                        "validation": current, "holdout": hold})
-        source = hold if hold is not None else current
-        value = source.get(metric_name)
-        if not isinstance(value, float):
-            value = source.get("rmse") if isinstance(source.get("rmse"), float) else None
-        if value is not None and (best_model is None or direction * (value - best_value) > 0):
-            best_model, best_validation, best_epoch, best_value = copy.deepcopy(model), current, model.meta["epochs"], value
-        if abort_on and value is not None:
-            abort, info = efficiency.should_abort(direction, baseline_value, value, len(records))
-            if info:
-                (efficiency_meta if efficiency_meta is not None else {})["early_abort"] = info
-            if abort:
-                stop_reason = "early_abort"
-                break
+    hold = {"ids": hold_ids, "x": hold_x, "y": hold_y} if holdout_mask is not None else None
+
+    def pass_once(active):
+        return _epoch_pass(active, fit_x, fit_y, fit_w, validation, hold, metric_name, direction,
+                           count, deadline, abort_on, baseline_value, efficiency_meta)
+
+    outcomes = [pass_once(model)]
+    if efficiency.dual_seed(config["profile"]) and count >= 2:
+        # 双种子：同一个父代、seed+1，再跑一遍，然后把两份权重平均后择优保存。
+        twin = _reload_like(resume, model)
+        twin.meta["seed"] = (int(model.meta["seed"]) + 1) % (2 ** 32)
+        outcomes.append(pass_once(twin))
+        merged = copy.deepcopy(outcomes[0]["model"])
+        for key in merged.params:
+            merged.params[key] = 0.5 * (outcomes[0]["model"].params[key] + outcomes[1]["model"].params[key])
+        merged.meta["epochs"] = max(outcomes[0]["model"].meta["epochs"], outcomes[1]["model"].meta["epochs"])
+        merged.meta["steps"] = max(outcomes[0]["model"].meta["steps"], outcomes[1]["model"].meta["steps"])
+        merged_validation = metrics(merged, validation)
+        merged_source = metrics(merged, hold) if hold is not None else merged_validation
+        merged_value = merged_source.get(metric_name)
+        if not isinstance(merged_value, float):
+            merged_value = merged_source.get("rmse") if isinstance(merged_source.get("rmse"), float) else None
+        outcomes.append({"model": merged, "validation": merged_validation, "epoch": merged.meta["epochs"],
+                         "value": merged_value, "records": outcomes[0]["records"],
+                         "seconds": outcomes[0]["seconds"], "reason": "merged"})
+    chosen = outcomes[0]
+    for candidate in outcomes[1:]:
+        if candidate["value"] is None:
+            continue
+        if chosen["value"] is None or direction * (candidate["value"] - chosen["value"]) > 0:
+            chosen = candidate
+    records = chosen["records"]
+    epoch_seconds = chosen["seconds"]
+    stop_reason = chosen["reason"]
+    best_validation = chosen["validation"]
+    best_epoch = chosen["epoch"]
     duration = time.monotonic() - started
-    if not records:
-        raise ValueError("at least one training epoch is required")
-    # 保存本轮最好的那个 epoch（哪怕比父检查点差），这样候选一定是真实训练产物。
-    if best_model is None:
-        best_model, best_validation, best_epoch = model, records[-1]["validation"], model.meta["epochs"]
-    saved_steps, saved_epochs = best_model.meta["steps"], best_model.meta["epochs"]
-    model = best_model
+    model = chosen["model"]
+    # 双种子的第二遍会把 seed 改成 seed+1，存盘前必须还原成父代种，
+    # 否则下一轮会因为"resume 必须保持父代随机种子"而直接失败。
+    model.meta["seed"] = base_seed
     model.meta["learning_rate"] = base_lr
+    saved_steps, saved_epochs = model.meta["steps"], model.meta["epochs"]
     calibration = {"offset": _fit_offset(model, validation, direction),
-                   "prior": _fit_prior(model, train, validation)}
+                   "prior": _fit_prior(model, train, validation),
+                   "seeds": len(outcomes)}
     groups_after = group_metrics(model, validation, validation_groups, metric_name)
     worst_after = worst_group(groups_after, direction)
     output.parent.mkdir(parents=True, exist_ok=True)

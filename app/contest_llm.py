@@ -99,8 +99,12 @@ def _diversify(plan: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
     same_epochs = plan["epochs"] == prev_epochs
     if not (same_lr and same_epochs):
         return plan  # 已经换了方向，不需要强制干预
-    plan["learning_rate_scale"] = _SCALE_RANGE[1] if prev_lr < 1.25 else _SCALE_RANGE[0]
-    plan["epochs"] = _EPOCH_RANGE[1] if prev_epochs < 3 else max(_EPOCH_RANGE[0], 2)
+    # v8：退火按"有界步进"而不是直接跳到量程边界。v7 直接跳 4.0 倍，实测把 A 打掉 6.4%。
+    if prev_lr < 1.25:
+        plan["learning_rate_scale"] = min(2.0, max(1.0, prev_lr * 2.0))
+    else:
+        plan["learning_rate_scale"] = max(0.25, prev_lr * 0.5)
+    plan["epochs"] = min(6, prev_epochs + 2) if prev_epochs < 3 else 2
     plan["reason"] = _text(
         "%s（连续 %d 轮未超过父检查点，按退火规则强制改变学习率与 epoch 数）" % (plan.get("reason", ""), rejections),
         DEFAULTS["reason"])

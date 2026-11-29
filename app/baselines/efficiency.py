@@ -32,7 +32,7 @@ ABORT_MARGIN = 0.02
 # v6 在 Model.fit 里实现了标准 inverted dropout（只在训练态生效，predict 不受影响）。
 PROFILE_REG = {
     "A": {"dropout": 0.25, "weight_decay": 1e-3, "class_weight": "balanced"},
-    "B": {"dropout": 0.0, "weight_decay": 0.0, "class_weight": None},
+    "B": {"dropout": 0.0, "weight_decay": 3e-4, "class_weight": None},
     "C": {"dropout": 0.0, "weight_decay": 0.0, "class_weight": None},
 }
 
@@ -47,10 +47,19 @@ GROUP_GUARD_RATIO = {"A": 0.02, "B": 0.05, "C": 0.01}
 C_ATTENUATION_COLUMNS = (3, 7, 8, 12, 18, 20, 21)
 ATTENUATION_FACTOR = 0.02
 
-# C 的 RUL 分段权重：早期样本的标签不可辨识（文献把目标 cap 在 125），
+# RUL 分段权重：早期样本的标签不可辨识（文献把目标 cap 在 125），
 # 但它们的大数值主导 MSE，会把模型往"给大值"拽（过估，NASA 分爆炸）。
-# 这里只改权重不改标签值，保持与平台"按原始 answer 评分"的口径一致。
-RUL_BAND = {"C": {"high": 125.0, "high_weight": 0.25, "low": 50.0, "low_weight": 2.5}}
+# v8 起：C 直接把训练目标截断到 RUL_CAP，并把被截断的那一段权重压到 0.1。
+# 只改训练目标与权重，推理输出仍是同一尺度（截断值），不引入单位漂移。
+RUL_CAP = {"C": 150.0}
+RUL_BAND = {
+    "C": {"cap_weight": 0.1, "low_ratio": 0.3, "low_weight": 3.0},
+    "B": {"high_quantile": 0.90, "high_weight": 0.5, "low_quantile": 0.30, "low_weight": 1.5},
+}
+
+# 单轮双种子：同一轮用 seed 与 seed+1 各训一遍，参数取平均后择优保存。
+# 目的是压住"换个种子就换结论"的方差，成本是本轮训练时间 ×2（不含物化与平台测样）。
+DUAL_SEED = ("A", "B", "C")
 
 # 训练集内留出（按物理单元整组留出），用于选最佳 epoch，避免"选 epoch"和"判采纳"都用同一份验证集。
 HOLDOUT_GROUPS = {"B": ("Bearing1_1",), "C": ("fd001",)}
@@ -86,8 +95,13 @@ def attenuation(profile, width) -> list:
     return vector
 
 
-def rul_weights(profile, targets):
-    """按 RUL 分段的样本权重（只改权重，不改标签值）。返回 None 表示不加权。"""
+def rul_cap(profile):
+    """训练目标的截断上限；没有配置就返回 None（不做截断）。"""
+    return RUL_CAP.get(str(profile).upper())
+
+
+def rul_weights(profile, targets, cap=None):
+    """按 RUL 分段给样本权重。targets 用未截断的原始值计算。返回 None 表示不加权。"""
     band = RUL_BAND.get(str(profile).upper())
     if not band:
         return None
@@ -95,9 +109,20 @@ def rul_weights(profile, targets):
 
     values = np.asarray(targets, dtype=np.float64).reshape(-1)
     weights = np.ones_like(values)
-    weights[values > float(band["high"])] = float(band["high_weight"])
-    weights[values < float(band["low"])] = float(band["low_weight"])
+    if "cap_weight" in band:
+        limit = float(cap if cap is not None else values.max())
+        weights[values >= limit] = float(band["cap_weight"])
+        weights[values < limit * float(band["low_ratio"])] = float(band["low_weight"])
+        return weights
+    high = float(np.quantile(values, float(band["high_quantile"])))
+    low = float(np.quantile(values, float(band["low_quantile"])))
+    weights[values >= high] = float(band["high_weight"])
+    weights[values <= low] = float(band["low_weight"])
     return weights
+
+
+def dual_seed(profile) -> bool:
+    return str(profile).upper() in DUAL_SEED
 
 
 def holdout_groups(profile):
