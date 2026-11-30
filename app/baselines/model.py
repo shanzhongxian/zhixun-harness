@@ -90,14 +90,22 @@ class Model:
             raise ValueError("invalid Adam second moment")
 
     def condition_of(self, x):
-        """按前 3 个工况设定量就近归簇；没有工况表时返回 None。"""
+        """按工况设定量就近归簇；没有工况表时返回 None。
+
+        v12：表里带 source 字段。source="settings" 表示设定量在末尾 3 列（实测列序），
+        缺省按"前 3 列"读，兼容 v11 及以前写下的 checkpoint。
+        """
         conds = self.meta.get("conds")
         if not isinstance(conds, dict):
             return None
         centers = np.asarray(conds.get("centers") or [], dtype=np.float64)
         if centers.ndim != 2 or centers.shape[0] < 1 or x.shape[1] < centers.shape[1]:
             return None
-        settings = x[:, :centers.shape[1]]
+        width = centers.shape[1]
+        if conds.get("source") == "settings":
+            settings = x[:, x.shape[1] - width:]
+        else:
+            settings = x[:, :width]
         distance = ((settings[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
         return distance.argmin(axis=1)
 

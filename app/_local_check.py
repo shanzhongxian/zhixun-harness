@@ -123,10 +123,15 @@ def main(key):
     state_dir = None
     work = tmp / "workspace"
     timings = []
+    selected = None
     for index in range(1, rounds + 1):
         if index > 1:
             latest = sorted(work.glob("round-*/candidate/checkpoint.npz"))[-1]
-            shutil.copyfile(latest, checkpoint)
+            # v12 修正：只有平台真的选中了本轮候选，才把它当成下一轮的父检查点。
+            # 选中 baseline-* 说明候选被门禁否掉，父检查点必须原地不动；
+            # v11 及以前这里无条件前进，等于把被否掉的模型当父代，本机分数才会来回跳。
+            if not str(selected or "").startswith("baseline"):
+                shutil.copyfile(latest, checkpoint)
             _rebind(frame, checkpoint, key)
         frame["round_index"] = index
         if state_dir is None:
@@ -153,13 +158,15 @@ def main(key):
         if code != 0 or host.failure:
             return 1
         print("record:", json.dumps(host.record, ensure_ascii=False)[:600])
+        selected = host.record.get("selected_artifact_id")
         state_dir = sorted(work.glob("round-%02d-*/state" % index))[-1]
         memory = json.loads((state_dir / "memory.json").read_text(encoding="utf-8"))
         print("memory rounds:", len(memory["rounds"]))
 
     candidates = sorted(work.glob("round-*/candidate/checkpoint.npz"))
     assert candidates, list(work.rglob("*"))
-    artifact = candidates[-1]
+    # 预测要用"链条上真正被选中的那个检查点"，不是最后一轮的候选。
+    artifact = checkpoint if str(selected or "").startswith("baseline") else candidates[-1]
     rows = [json.loads(line) for line in (package / "public" / "validation.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()][:6]
     payload = "\n".join(json.dumps({"task": task, "inputs": row["inputs"]}, ensure_ascii=False) for row in rows) + "\n"
     started = time.perf_counter()

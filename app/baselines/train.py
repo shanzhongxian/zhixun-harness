@@ -77,14 +77,24 @@ def balanced_weights(targets, classes):
     return weights / weights.mean()
 
 
-def _condition_table(x, atten):
-    """按前 3 个工况设定量把样本归簇，返回每簇的 center/mean/scale（最多 6 簇）。
+def _condition_table(x, atten, profile="C"):
+    """按工况设定量把样本归簇，返回每簇的 center/mean/scale（最多 12 簇）。
 
     FD002/FD004 只取 6 组离散的设定量组合，因此按四舍五入后的三元组分组既精确又便宜，
     不需要迭代 k-means。统计量随 checkpoint 落盘，推理期按样本自带的设定量查表。
+
+    v12 修正：设定量在特征向量的末尾 3 列（flatten 按字典键字母序排序，传感器在前）。
+    v11 取的是前 3 列（s1/s2/s3 = T2/T24/T30），那是工况的代理量、同时随退化漂移，
+    按它分组等于按退化程度分桶再各自减均值，会把退化趋势一起抹掉。
     """
-    settings = x[:, :3]
-    keys = np.round(settings, 6)
+    sl = efficiency.condition_slice(profile, x.shape[1])
+    settings = x[:, sl]
+    # 设定量带 ±0.01 量级的采样抖动（海拔 10.0 与 10.01 是同一个工况），
+    # 按 6 位小数分组会切出上万个伪工况。量化到 2 位小数、并把海拔按整数归档后，
+    # 正好还原 C-MAPSS 的 6 个真实工况（0/10/20/25/35/42 千英尺 × 对应马赫与油门）。
+    keys = np.round(settings, 2) + 0.0
+    if keys.shape[1] >= 2:
+        keys[:, 0] = np.round(keys[:, 0], 0) + 0.0
     unique, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
     if len(unique) < 2:
         return None
@@ -107,12 +117,13 @@ def _condition_table(x, atten):
             centers.append([0.0, 0.0, 0.0]); means.append([0.0] * x.shape[1]); scales.append([1.0] * x.shape[1])
             continue
         subset = values[mask]
-        centers.append([round(float(v), 6) for v in settings[mask].mean(axis=0)])
+        centers.append([round(float(v), 6) for v in keys[mask].mean(axis=0)])
         means.append([float(v) for v in subset.mean(axis=0)])
         spread = subset.std(axis=0)
         spread[spread < 1e-12] = 1.0
         scales.append([float(v) for v in spread])
-    return {"centers": centers, "mean": means, "scale": scales, "clusters": clusters}
+    return {"centers": centers, "mean": means, "scale": scales,
+            "clusters": clusters, "source": efficiency.condition_source(profile)}
 
 
 def _holdout_split(profile, ids, rotation=0):
@@ -324,27 +335,58 @@ def _window_matrix(ids, x, profile, length):
     return out
 
 
-def _distill_soft(train, validation, config, seed_value, learning_rate, baseline_value):
+def _distill_soft(train, validation, config, seed_value, learning_rate, baseline_value, parent=None):
     """窗口教师：把教师的预测当软标签交给单样本学生。
 
     只有教师的验证误差严格优于父代时才启用，否则这一轮不做蒸馏。
+
+    v12：教师从父检查点热启动——把父代 w1（列数 = 单帧特征数）铺在窗口的最后一帧位置，
+    其余帧权重置零，b1/w2/b2 照抄。这样教师的初始输出恒等于父代，训练几个 epoch 后
+    只要窗口真有信息就会严格更好，闸门通过率显著上升；同时省掉从零学起的时间。
     """
     cfg = efficiency.distill_config(config["profile"])
     if not cfg or not isinstance(baseline_value, float):
         return None, {"reason": "disabled"}
     length = int(cfg["length"])
+    width = int(train["x"].shape[1])
     teacher_x = _window_matrix(train["ids"], train["x"], config["profile"], length)
     validation_x = _window_matrix(validation["ids"], validation["x"], config["profile"], length)
     paths = ["%s@%d" % (name, slot) for slot in range(length) for name in train["paths"]]
+    hidden = int(cfg["hidden"])
+    warm = False
+    if parent is not None:
+        hidden = max(hidden, int(parent.meta.get("hidden") or 0))
     teacher = Model(config["task"], paths, config.get("classes") or [], teacher_x,
                     np.asarray(train["y"], dtype=np.float64),
-                    hidden=int(cfg["hidden"]), seed=int(seed_value))
+                    hidden=hidden, seed=int(seed_value))
     teacher.meta["learning_rate"] = float(learning_rate)
-    teacher.fit(teacher_x, np.asarray(train["y"], dtype=np.float64), int(cfg["epochs"]))
+    if parent is not None and bool(cfg.get("warm", True)):
+        parent_w1 = np.asarray(parent.params["w1"], dtype=np.float64)
+        if parent_w1.shape == (width, hidden) and teacher.params["w1"].shape == (length * width, hidden):
+            weights = np.zeros_like(teacher.params["w1"])
+            weights[(length - 1) * width:, :] = parent_w1
+            teacher.params["w1"] = weights
+            teacher.params["b1"] = np.asarray(parent.params["b1"], dtype=np.float64).copy()
+            if teacher.params["w2"].shape == parent.params["w2"].shape:
+                teacher.params["w2"] = np.asarray(parent.params["w2"], dtype=np.float64).copy()
+                teacher.params["b2"] = np.asarray(parent.params["b2"], dtype=np.float64).copy()
+            warm = True
+    # 教师只在均匀抽样的子集上拟合（教师训完即弃，行数够学出「多看几帧更准」即可），
+    # 软标签仍然覆盖全部训练行。
+    rows = int(train["x"].shape[0])
+    limit = int(efficiency.DISTILL_MAX_ROWS)
+    if rows > limit:
+        index = np.linspace(0, rows - 1, limit).astype(np.int64)
+        fit_x, fit_y = teacher_x[index], np.asarray(train["y"], dtype=np.float64)[index]
+    else:
+        fit_x, fit_y = teacher_x, np.asarray(train["y"], dtype=np.float64)
+    teacher.fit(fit_x, fit_y, int(cfg["epochs"]))
     predicted = teacher.predict(validation_x)
     target = np.asarray(validation["y"], dtype=np.float64)
     value = float(np.sqrt(np.mean((predicted - target) ** 2)))
-    info = {"length": length, "hidden": int(cfg["hidden"]), "teacher_rmse": round(value, 6),
+    info = {"length": length, "hidden": hidden, "epochs": int(cfg["epochs"]),
+            "warm_start": warm,
+            "teacher_rmse": round(value, 6),
             "parent_rmse": round(float(baseline_value), 6)}
     if not value < float(baseline_value):
         info["applied"] = False
@@ -452,7 +494,7 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
         model.meta["atten"] = atten
     # 多工况归一化（C）：父代没有工况表时算一次，之后随 checkpoint 继承。
     if config["profile"] == "C" and not isinstance(model.meta.get("conds"), dict):
-        table = _condition_table(train["x"], atten)
+        table = _condition_table(train["x"], atten, config["profile"])
         if table:
             model.meta["conds"] = table
     model.validate()
@@ -467,7 +509,7 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     if config["task"] == "regression":
         soft, distill_info = _distill_soft(train, validation, config, base_seed,
                                            float(learning_rate or 0.003),
-                                           validation_before.get("rmse"))
+                                           validation_before.get("rmse"), model)
         if soft is not None:
             alpha = float(distill_info["alpha"])
             train["y"] = (1.0 - alpha) * np.asarray(train["y"], dtype=np.float64) + alpha * np.asarray(soft, dtype=np.float64)

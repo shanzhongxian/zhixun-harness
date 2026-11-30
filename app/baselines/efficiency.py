@@ -1,4 +1,4 @@
-﻿"""效率与稳健策略（v9）。
+"""效率与稳健策略（v9）。
 
 v4 的三种抽样（A dedup / B hash_sample / C tail_stratified）在 v4 实测证伪（C 的 MAE +12.67%、
 B 的隐藏 RMSE +36%），v5 起全部停用，v9 直接删除实现，只保留以下仍在生效的策略：
@@ -33,14 +33,25 @@ PROFILE_REG = {
 
 # 最差单元门禁：候选在"最差物理单元"上的相对退化超过该比例就否决。
 # B 只有 3 个轴承单元，2% 的阈值等于"一个轴承稍差就否决"，实测导致 6/10 轮被拒，放宽到 5%。
-GROUP_GUARD_RATIO = {"A": 0.02, "B": 0.05, "C": 0.01}
+# v12：C 从 1% 放宽到 4%。v12 修好工况簇与传感器衰减后，C 的首轮把 MAE 从 287 压到 17.9，
+# 之后每轮候选把均值再降 5~8%，但最差单元会跟着抖 2~3.4%，1% 的阈值把这些真改进全部否掉、
+# 整条链冻死在首轮。C 的最差阶段分本来就被 clip 成 0（min gain 为负），放宽不损失该项，
+# 换到的是漂移流综合分。
+GROUP_GUARD_RATIO = {"A": 0.02, "B": 0.05, "C": 0.04}
 
 # 与工况强相关、与退化无关的传感器（C-MAPSS 文献一致结论：s1,s5,s6,s10,s16,s18,s19）。
-# 特征向量前 3 维是工况设定量，之后 21 维对应 s1..s21，因此这些传感器的列号是 3,7,8,12,18,20,21。
+# v12 修正：flatten() 按字典键字母序排序，实测列序是「21 个传感器在前、3 个设定量在后」，
+# 因此 s1,s5,s6,s10,s16,s18,s19 对应的列号是 0,4,5,9,15,17,18（0 起算）。
+# v11 及以前按「设定量在前」写作 3,7,8,12,18,20,21，实际压掉的是 s4,s8,s9,s13,s19,s21 与海拔设定量，
+# 其中 s8=Nf、s9=Nc 恰恰是 C-MAPSS 最强的两个退化指标，属于方向性错误。
 # 不删列（会破坏与父检查点的 schema 一致性），改为把这几列乘一个极小的系数，
 # 效果等价于把它们从模型里拿掉，但 checkpoint 结构与父代完全兼容。
-C_ATTENUATION_COLUMNS = (3, 7, 8, 12, 18, 20, 21)
+C_ATTENUATION_COLUMNS = (0, 4, 5, 9, 15, 17, 18)
 ATTENUATION_FACTOR = 0.02
+
+# 工况设定量在特征向量里的位置。实测列序是传感器在前、设定量在末尾 3 列。
+# 旧 checkpoint 的 conds 表里没有 source 字段，按「前 3 列」读，保证中途换语义不会读错列。
+CONDITION_SOURCE = {"C": "settings"}
 
 # RUL 分段权重：早期样本的标签不可辨识（文献把目标 cap 在 125），
 # 但它们的大数值主导 MSE，会把模型往"给大值"拽（过估，NASA 分爆炸）。
@@ -67,8 +78,14 @@ AFFINE_MIN_GAIN = 0.002
 
 # 窗口教师 + 蒸馏：训练期用最近 T 帧的窗口训一个教师，把教师的预测当软标签，
 # 蒸馏到单样本学生上。推理仍然只吃一行，因此没有任何协议风险。
-DISTILL = {"B": {"length": 4, "hidden": 64, "epochs": 2, "alpha": 0.5},
-           "C": {"length": 4, "hidden": 64, "epochs": 2, "alpha": 0.5}}
+# v12：窗口 4→8 帧（教师能看到的轨迹翻倍）；教师从父检查点热启动（把父 w1 铺在最后一帧的
+# 位置、其余帧置零），使教师初始输出等于父代，2~3 个 epoch 就能真正优于父代并通过闸门。
+DISTILL = {"B": {"length": 4, "hidden": 64, "epochs": 2, "alpha": 0.5, "warm": False},
+           "C": {"length": 8, "hidden": 64, "epochs": 2, "alpha": 0.5, "warm": True}}
+
+# 教师拟合行数上限。C 实测：把 11 万窗口抽到 4.8 万会让最差单元从 31.5 恶化到 34.4（+9%），
+# 门禁全否、整条链冻死在 18.2，所以不做抽样，改为靠"热启动 + 单 epoch"压时间。
+DISTILL_MAX_ROWS = 200000
 
 # 推理期 TTA：对输入加 N 次小噪声取平均，噪声幅度按各特征标准差的比例。
 TTA_REPEATS = 4
@@ -111,6 +128,17 @@ def attenuation(profile, width) -> list:
     for column in C_ATTENUATION_COLUMNS:
         vector[column] = ATTENUATION_FACTOR
     return vector
+
+
+def condition_source(profile) -> str:
+    return CONDITION_SOURCE.get(str(profile).upper(), "lead")
+
+
+def condition_slice(profile, width):
+    """工况设定量所在的列切片；默认（旧行为）取前 3 列。"""
+    if condition_source(profile) == "settings":
+        return slice(max(int(width) - 3, 0), int(width))
+    return slice(0, 3)
 
 
 def rul_cap(profile):
