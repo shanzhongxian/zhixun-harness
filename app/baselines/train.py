@@ -115,9 +115,12 @@ def _condition_table(x, atten):
     return {"centers": centers, "mean": means, "scale": scales, "clusters": clusters}
 
 
-def _holdout_split(profile, ids):
-    """按物理单元整组留出训练集的一部分，用于选 epoch（不让验证集既选 epoch 又判采纳）。"""
-    tokens = efficiency.holdout_groups(profile)
+def _holdout_split(profile, ids, rotation=0):
+    """按物理单元整组留出训练集的一部分，用于选 epoch（不让验证集既选 epoch 又判采纳）。
+
+    v10 起按轮次轮换留出的舰队/轴承，逼模型学跨工况不变的特征而不是记住某一支。
+    """
+    tokens = efficiency.holdout_groups(profile, rotation)
     if not tokens:
         return None
     groups = [group_key(identity, profile) for identity in ids]
@@ -130,9 +133,10 @@ def _holdout_split(profile, ids):
 
 
 def _fit_affine(model, validation):
-    """事后线性标定：在验证集上拟合 y ≈ a·pred + b，只有确实降误差才写进 checkpoint。
+    """事后线性标定：拟合 y ≈ a·pred + b。
 
-    v8 只减了一个常数（截距），斜率的缺失意味着"预测离散度偏大"这类系统性偏差修不掉。
+    全局一组之外，C 还按工况簇各拟合一组：4 个子集 × 多工况的系统偏差方向不同，
+    全局斜率会互相抵消。两种方案都在验证集上比较，只有确实降误差的才写进 checkpoint。
     """
     if model.meta["task"] != "regression":
         return None
@@ -144,20 +148,76 @@ def _fit_affine(model, validation):
     if float(np.std(predicted)) < 1e-9 or len(predicted) < 8:
         return None
     low, high = efficiency.affine_range()
-    design = np.stack([predicted, np.ones_like(predicted)], axis=1)
-    solution, *_ = np.linalg.lstsq(design, target, rcond=None)
-    slope, intercept = float(solution[0]), float(solution[1])
-    slope = max(float(low), min(float(high), slope))
     limit = 0.10 * float(model.meta["target_scale"])
-    intercept = max(-limit, min(limit, intercept))
-    refined = np.maximum(0.0, slope * predicted + intercept)
-    candidate = float(np.sqrt(np.mean((refined - target) ** 2)))
-    if not candidate < baseline * (1.0 - float(efficiency.AFFINE_MIN_GAIN)):
+
+    def solve(mask):
+        if int(mask.sum()) < 8:
+            return None
+        design = np.stack([predicted[mask], np.ones(int(mask.sum()))], axis=1)
+        try:
+            solution, *_ = np.linalg.lstsq(design, target[mask], rcond=None)
+        except np.linalg.LinAlgError:
+            return None
+        slope = max(float(low), min(float(high), float(solution[0])))
+        intercept = max(-limit, min(limit, float(solution[1])))
+        refined = np.maximum(0.0, slope * predicted[mask] + intercept)
+        value = float(np.sqrt(np.mean((refined - target[mask]) ** 2)))
+        return slope, intercept, value
+
+    everything = np.ones(len(predicted), dtype=bool)
+    overall = solve(everything)
+    global_fit = None
+    if overall is not None:
+        slope, intercept, _ = overall
+        refined = np.maximum(0.0, slope * predicted + intercept)
+        candidate = float(np.sqrt(np.mean((refined - target) ** 2)))
+        if candidate < baseline * (1.0 - float(efficiency.AFFINE_MIN_GAIN)):
+            global_fit = {"affine": [round(slope, 9), round(intercept, 9)],
+                          "slope": round(slope, 6), "intercept": round(intercept, 6),
+                          "rmse_before": round(baseline, 6), "rmse_after": round(candidate, 6),
+                          "kind": "global"}
+
+    cluster_fit = None
+    if efficiency.affine_per_cluster(model.meta.get("profile", "")):
+        index = model.condition_of(validation["x"])
+        if index is not None and len(np.unique(index)) > 1:
+            rows = int(np.minimum(len(predicted), 1e9))
+            refined = predicted.copy()
+            values = []
+            ok = True
+            for cluster in range(int(index.max()) + 1):
+                mask = index == cluster
+                if int(mask.sum()) < efficiency.AFFINE_MIN_CLUSTER_ROWS:
+                    values.append([1.0, 0.0])
+                    continue
+                solved = solve(mask)
+                if solved is None:
+                    ok = False
+                    break
+                slope, intercept, _ = solved
+                values.append([round(slope, 9), round(intercept, 9)])
+                refined[mask] = np.maximum(0.0, slope * predicted[mask] + intercept)
+            if ok and values:
+                candidate = float(np.sqrt(np.mean((refined - target) ** 2)))
+                if candidate < baseline * (1.0 - float(efficiency.AFFINE_MIN_GAIN)):
+                    fallback = global_fit["affine"] if global_fit else [1.0, 0.0]
+                    cluster_fit = {"affine_clusters": {"values": values, "fallback": fallback},
+                                   "rmse_before": round(baseline, 6), "rmse_after": round(candidate, 6),
+                                   "clusters": len(values), "kind": "per_cluster"}
+
+    chosen = global_fit
+    if cluster_fit and (chosen is None or cluster_fit["rmse_after"] < chosen["rmse_after"]):
+        chosen = cluster_fit
+    if chosen is None:
         return None
-    model.meta["affine"] = [round(slope, 9), round(intercept, 9)]
+    model.meta.pop("affine", None)
+    model.meta.pop("affine_clusters", None)
     model.meta.pop("offset", None)
-    return {"slope": round(slope, 6), "intercept": round(intercept, 6),
-            "rmse_before": round(baseline, 6), "rmse_after": round(candidate, 6)}
+    if chosen is global_fit:
+        model.meta["affine"] = chosen["affine"]
+    else:
+        model.meta["affine_clusters"] = chosen["affine_clusters"]
+    return chosen
 
 
 def _widen(model, target):
@@ -263,7 +323,8 @@ def _fit_prior(model, train, validation):
 
 def train_run(profile, train_path, validation_path, output, *, resume, epochs=None,
               learning_rate=None, batch_size=None, seed=None, stage_id="baseline",
-              label_provenance=None, primary_metric=None, deadline=None, efficiency_meta=None):
+              label_provenance=None, primary_metric=None, deadline=None, efficiency_meta=None,
+              rotation=0):
     """Continue an existing checkpoint. Training from scratch is not supported by design.
 
     primary_metric 决定本轮保存哪一个 epoch；deadline 是单调时钟上的软截止时间，
@@ -353,7 +414,7 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     worst_before = worst_group(groups_before, direction)
     if config["task"] == "classification" and efficiency.class_weight_mode(config["profile"]) == "balanced":
         model.class_weight = balanced_weights(train["y"], config.get("classes") or [])
-    holdout_mask = _holdout_split(config["profile"], train["ids"])
+    holdout_mask = _holdout_split(config["profile"], train["ids"], rotation)
     fit_x, fit_y, fit_w = train["x"], train["y"], sample_weight
     hold_x = hold_y = None
     if holdout_mask is not None:

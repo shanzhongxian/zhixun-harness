@@ -229,6 +229,17 @@ class Model:
                 result /= result.sum(axis=1, keepdims=True)
             return result
         raw = logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"]
+        table = self.meta.get("affine_clusters")
+        if isinstance(table, dict):
+            params = np.asarray(table["values"], dtype=np.float64)
+            fallback = np.asarray(table.get("fallback") or [1.0, 0.0], dtype=np.float64)
+            index = self.condition_of(x)
+            if index is None or len(params) == 0:
+                raw = fallback[0] * raw + fallback[1]
+            else:
+                picked = params[np.clip(index, 0, len(params) - 1)]
+                raw = picked[:, 0] * raw + picked[:, 1]
+            return np.maximum(0, raw)
         affine = self.meta.get("affine")
         if isinstance(affine, list) and len(affine) == 2:
             raw = float(affine[0]) * raw + float(affine[1])

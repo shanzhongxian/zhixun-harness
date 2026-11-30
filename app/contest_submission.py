@@ -360,6 +360,7 @@ def train(rnd) -> None:
         primary_metric=context["metric"],
         deadline=_deadline(rnd, round_started),
         efficiency_meta=filter_meta,
+        rotation=int(rnd.round_index),
     )
     _log("[timing] train=%.2fs report=%.2fs epochs=%s strategy=%s"
          % (time.monotonic() - round_started, float(report.get("training_seconds") or 0.0),

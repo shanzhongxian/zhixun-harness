@@ -46,7 +46,7 @@ ATTENUATION_FACTOR = 0.02
 # 但它们的大数值主导 MSE，会把模型往"给大值"拽（过估，NASA 分爆炸）。
 # v8 起：C 直接把训练目标截断到 RUL_CAP，并把被截断的那一段权重压到 0.1。
 # 只改训练目标与权重，推理输出仍是同一尺度（截断值），不引入单位漂移。
-RUL_CAP = {"C": 150.0}
+RUL_CAP = {"C": 125.0}
 RUL_BAND = {
     "C": {"cap_weight": 0.1, "low_ratio": 0.3, "low_weight": 3.0},
     "B": {"high_quantile": 0.90, "high_weight": 0.5, "low_quantile": 0.30, "low_weight": 1.5},
@@ -54,12 +54,12 @@ RUL_BAND = {
 
 # 单轮多种子：同一轮用 seed..seed+N-1 各训一遍，参数取平均后与各单跑一起择优保存。
 # 压住"换个种子就换结论"的方差；成本 ≈ 本轮训练时间 ×N（不含物化与平台测样）。
-SEED_COUNT = {"A": 2, "B": 4, "C": 3}
+SEED_COUNT = {"A": 2, "B": 4, "C": 2}
 DUAL_SEED = ("A", "B", "C")
 
 # 第 1 轮把隐层加宽到该宽度：新增列/行全零，扩容前后对同一输入的输出逐位相同，
 # 因此仍然是从父检查点续训（只是多了一组当前不起作用的单元）。
-WIDEN_HIDDEN = {"B": 64, "C": 64}
+WIDEN_HIDDEN = {"B": 64, "C": 96}
 
 # 事后线性标定：predict 前套 y ≈ a·pred + b。v8 只做了截距（offset），斜率是缺的那一半。
 AFFINE_RANGE = (0.6, 1.15)
@@ -70,7 +70,12 @@ TTA_REPEATS = 4
 TTA_NOISE = 0.01
 
 # 训练集内留出（按物理单元整组留出），用于选最佳 epoch，避免"选 epoch"和"判采纳"都用同一份验证集。
-HOLDOUT_GROUPS = {"B": ("Bearing1_1",), "C": ("fd001",)}
+HOLDOUT_GROUPS = {"B": ("Bearing1_1", "Bearing2_1", "Bearing3_1"),
+                  "C": ("fd001", "fd002", "fd003", "fd004")}
+
+# 每簇标定：C 有 4 个子集 × 多工况，全局一组 (a,b) 修不掉工况级系统偏差。
+AFFINE_PER_CLUSTER = {"C"}
+AFFINE_MIN_CLUSTER_ROWS = 200
 HOLDOUT_MIN_ROWS = 200
 
 # A 的后验先验校正强度（macro-F1 对 30 行的最小类极敏感）。
@@ -145,8 +150,15 @@ def affine_range():
     return AFFINE_RANGE
 
 
-def holdout_groups(profile):
-    return tuple(HOLDOUT_GROUPS.get(str(profile).upper(), ()))
+def holdout_groups(profile, rotation=0):
+    tokens = tuple(HOLDOUT_GROUPS.get(str(profile).upper(), ()))
+    if len(tokens) <= 1:
+        return tokens
+    return (tokens[int(rotation) % len(tokens)],)
+
+
+def affine_per_cluster(profile) -> bool:
+    return str(profile).upper() in AFFINE_PER_CLUSTER
 
 
 def prior_tau(profile) -> float:
