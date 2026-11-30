@@ -160,3 +160,29 @@ C 的单轮里 8.4–8.5 秒花在物化阶段（每轮重写 113,089 行训练�
 ### 截断值 150 的依据与风险
 
 C-MAPSS 文献一律把 RUL 截到 125；平台参考水平 RMSE 38.7 只可能在低 RUL 区间达到；隐藏集 9,687 条对应 707 个测试单元、平均每单元约 14 个快照，说明判分点集中在临近失效段。若隐藏集确实以近失效样本为主，截断会同时缓解过估与 NASA 分膨胀；若隐藏集含 RUL 200 以上的样本，会被系统性低估。回滚方式：把 `RUL_CAP` 改成 `{}`。
+
+## v9 相对 v8 的改动（6 个文件）
+
+| 文件 | 改动 |
+|---|---|
+| `app/baselines/efficiency.py` | **删除约 110 行 v4 抽样遗产**（`_dedup` / `_hash_sample` / `_tail_stratified` / `_quantile` 与四个配套常量、`filter_for`、`PROFILE_FILTER`）与不再使用的 `hashlib`/`json` 导入；`filter_rows` 退化为纯透传，不再提前 `list()` 整份数据；新增 `SEED_COUNT`（A 2 / B 4 / C 3）、`WIDEN_HIDDEN`（B、C 加宽到 64）、`AFFINE_RANGE`、`AFFINE_MIN_GAIN`、`TTA_REPEATS`、`TTA_NOISE` 及对应取值函数；模块说明重写 |
+| `app/baselines/model.py` | 回归输出改为**线性标定**（`affine = [a, b]`，兼容旧的 `offset`）；新增 `predict_tta()`（推理期输入抖动平均） |
+| `app/baselines/train.py` | `_fit_offset` 换成 `_fit_affine`（最小二乘拟合斜率与截距，验证 RMSE 至少降 0.2% 才采纳）；新增 `_widen()`（函数等价扩容）；`_reload_like` 按参考模型宽度扩容；`if config["hidden"] > model.meta["hidden"]` 才报错；多种子循环替代双种子；每 epoch 只算一个指标集；留出集判定去掉逐串 `str()`；`hold` 字典不再携带无人使用的 ids；报告的 `normalization` 按实际配置输出并新增 `hidden` / `affine` |
+| `app/contest_submission.py` | 删除 `TASKS`；A 的 epoch 上限 6 → 4；`filter_rows` 的 meta 用 `write_jsonl` 的实际行数补全；predict 走 `predict_tta`（无该方法时回退 `predict`）；`probe.json` 增加 `affine` / `hidden` / `seeds` |
+| `app/contest_llm.py` | 删除 `no_op` 判定与 `batch_size_scale` 字段 |
+| `app/_test_units.py` | 同步 `no_op` 的断言（现在恒为 `train`） |
+
+### v9 本机实测（4C4G、`--network none`、十轮）
+
+| 任务 | 单轮用时 | 十轮合计 | 首轮候选 | v8 首轮候选 |
+|---|---|---|---|---|
+| A（2 种子、4 epoch） | 1.2–1.3 s | 12.7 s | 0.7267 | 0.7265 |
+| B（4 种子、8 epoch、扩容 64） | 2.2–2.9 s | 27.9 s | 520.46 | 534.73 |
+| C（3 种子、4 epoch、扩容 64） | 10.4–13.2 s | 119.0 s | 30.86 | 35.30 |
+
+合计 159.6 秒（v8 为 166.8 秒）。B、C 的首轮候选比 v8 分别低 2.7% 与 12.6%。
+
+### 扩容为什么不算"从头建模型"
+
+新增的 32 个隐单元，输入权重与输出权重全部初始化为零，扩容前后对同一输入的输出逐位相同；之后每轮都从这个更宽的父亲续训。
+`_widen()` 只在父代窄于目标宽度时执行，第二轮起是空操作。

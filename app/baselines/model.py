@@ -228,8 +228,26 @@ class Model:
                 result = result * weights[None, :]
                 result /= result.sum(axis=1, keepdims=True)
             return result
-        offset = float(self.meta.get("offset", 0.0) or 0.0)
-        return np.maximum(0, logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"] - offset)
+        raw = logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"]
+        affine = self.meta.get("affine")
+        if isinstance(affine, list) and len(affine) == 2:
+            raw = float(affine[0]) * raw + float(affine[1])
+        else:
+            raw = raw - float(self.meta.get("offset", 0.0) or 0.0)
+        return np.maximum(0, raw)
+
+    def predict_tta(self, x, repeats=4, noise=0.01):
+        """推理期 TTA：对输入加小噪声多次前向取平均，只用于提交时的逐样本预测。"""
+        base = self.predict(x)
+        count = int(repeats)
+        if count <= 1:
+            return base
+        rng = np.random.default_rng(20261130)
+        spread = np.abs(self.scale) * float(noise)
+        total = base
+        for _ in range(count - 1):
+            total = total + self.predict(x + rng.normal(0.0, 1.0, x.shape) * spread)
+        return total / float(count)
 
     def save(self, path):
         self.validate()

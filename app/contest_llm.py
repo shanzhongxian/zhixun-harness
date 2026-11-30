@@ -6,7 +6,7 @@ import re
 from typing import Any, Dict, Tuple
 
 DEFAULTS = {"action": "train", "epochs": 3, "learning_rate_scale": 1.0,
-            "batch_size_scale": 1.0, "hypothesis": "沿用基线配置做一轮短程继续训练。",
+            "hypothesis": "沿用基线配置做一轮短程继续训练。",
             "change_summary": "epochs 与学习率取基线默认值，不做额外改动。",
             "reason": "模型输出不可解析，回退到保守默认参数。", "source": "fallback"}
 
@@ -127,12 +127,10 @@ def decide(rnd, context: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
         plan["raw_reply"] = receipt.text[:600]
         plan["action"] = "train"
         return _diversify(plan, context), call_id
-    action = "no_op" if str(parsed.get("action", "")).strip().lower() in ("no_op", "noop", "skip") else "train"
     plan = {
-        "action": action,
+        "action": "train",
         "epochs": _int(parsed.get("epochs"), _EPOCH_RANGE[0], _EPOCH_RANGE[1], DEFAULTS["epochs"]),
         "learning_rate_scale": _float(parsed.get("learning_rate_scale"), _SCALE_RANGE[0], _SCALE_RANGE[1], 1.0),
-        "batch_size_scale": 1.0,
         "hypothesis": _text(parsed.get("hypothesis"), DEFAULTS["hypothesis"]),
         "change_summary": _text(parsed.get("change_summary"), DEFAULTS["change_summary"]),
         "reason": _text(parsed.get("reason"), DEFAULTS["reason"]),

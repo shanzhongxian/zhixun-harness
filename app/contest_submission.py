@@ -1,4 +1,4 @@
-"""参赛提交入口（contest.harness.workspace.v2）。
+﻿"""参赛提交入口（contest.harness.workspace.v2）。
 
 describe: 由 SDK 输出协议行。
 train:   读公开数据 → 走平台网关做一次决策 → 继续训练基线权重 → 提交候选 → 收尾。
@@ -23,7 +23,6 @@ import contest_data  # noqa: E402
 import contest_llm  # noqa: E402
 import contest_paths as paths  # noqa: E402
 
-TASKS = ["classification", "regression"]
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
 _METRIC_DIRECTION = {"macro_f1": "higher", "mae": "lower", "rmse": "lower"}
 # 主指标之外的夹具指标：主指标好转但夹具指标大幅变差时否决，避免"最差阶段"被拉垮。
@@ -80,6 +79,7 @@ def _materialize(rnd, work: Path, key: str):
     # 效率策略在物化阶段生效：少写、少解析、少训练，三者同源。
     rows, filter_meta = efficiency.filter_rows(key, rnd.data.training_rows())
     train_rows = contest_data.write_jsonl(rows, train_path)
+    filter_meta = dict(filter_meta, rows_before=train_rows, rows_after=train_rows)
     validation_rows = contest_data.write_jsonl(rnd.data.validation_rows(), validation_path)
     if not train_rows or not validation_rows:
         raise RuntimeError("公开数据为空：train=%d validation=%d" % (train_rows, validation_rows))
@@ -331,7 +331,7 @@ def train(rnd) -> None:
     plan["action"] = "train"
     # 按数据量给 epoch 封顶：A 只有 445 行、12 epoch 实测过拟合（十轮里 6 轮退化），封到 6；
     # B 7,032 行给 8；C 11 万行给 4（与 v6 一致，控成本）。
-    epoch_cap = 6 if train_rows <= 2000 else (8 if train_rows <= 20000 else 4)
+    epoch_cap = 4 if train_rows <= 2000 else (8 if train_rows <= 20000 else 4)
     if plan["epochs"] > epoch_cap:
         _log("[cap] epochs %d -> %d (train_rows=%d)" % (plan["epochs"], epoch_cap, train_rows))
         plan["epochs"] = epoch_cap
@@ -414,6 +414,9 @@ def train(rnd) -> None:
         "validation_by_epoch": report.get("validation_by_epoch"),
         "efficiency": report.get("efficiency"),
         "rejections_before": context["rejections"],
+        "affine": report.get("affine"),
+        "hidden": (report.get("configuration") or {}).get("hidden"),
+        "seeds": (report.get("efficiency") or {}).get("calibration", {}).get("seeds"),
         "accepted": accepted,
     }
     (candidate / "probe.json").write_text(
@@ -533,12 +536,17 @@ def predict(sample, model_dir=None):
     del model_dir
     model = _model(_checkpoint_path())
     import numpy as np
+    from baselines import efficiency
     from baselines.data import flatten
 
     feature_paths, values = flatten(sample.inputs)
     if feature_paths != model.meta["paths"]:
         values = contest_data.vector(sample.inputs, model.meta["paths"])
-    output = model.predict(np.asarray([values], dtype=np.float64))[0]
+    matrix = np.asarray([values], dtype=np.float64)
+    if hasattr(model, "predict_tta"):
+        output = model.predict_tta(matrix, efficiency.TTA_REPEATS, efficiency.TTA_NOISE)[0]
+    else:
+        output = model.predict(matrix)[0]
     if model.meta["task"] == "regression":
         return {"value": float(max(0.0, output))}
     scores = [float(min(1.0, max(0.0, value))) for value in output]

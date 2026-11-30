@@ -1,22 +1,17 @@
-"""效率策略：三个任务各用一种"减少参与训练的行"的方法，三种机制互不相同、均通用。
+﻿"""效率与稳健策略（v9）。
 
-A -- dedup          内容去重：特征完全相同的行只保留第一条。气体识别是稳态采样，
-                    重复行不携带新信息，去掉后物化、解析与训练同步变少。
-B -- hash_sample    确定性抽样：按样本 id 的哈希取前 70%，保持原有分布与每个运行单元的覆盖，
-                    不依赖标签，因此不会引入选择偏差。
-C -- tail_stratified 尾部保留分层抽样：按标签分位切分，最高 10% 分位（高 RUL 尾部）
-                    全量保留，其余压到总行数的 35%。尾部是最影响非对称评分的一段，
-                    因此这一步只压缩稠密中段，不丢尾部。
+v4 的三种抽样（A dedup / B hash_sample / C tail_stratified）在 v4 实测证伪（C 的 MAE +12.67%、
+B 的隐藏 RMSE +36%），v5 起全部停用，v9 直接删除实现，只保留以下仍在生效的策略：
 
-三者都只决定"用哪些行继续训练"，不改网络结构、不改 checkpoint 格式，
-因此仍然是从平台父检查点续训。
+- 轮次级早停（A）与末端 cooldown；
+- 每任务的正则、类别权重、RUL 分段样本权重、RUL 截断；
+- 训练集内按物理单元整组留出（选 epoch 用）；
+- 单轮多种子平均、推理期 TTA、事后线性标定；
+- 第 1 轮的函数等价扩容（隐层加宽）。
 """
 from __future__ import annotations
 
-import hashlib
-import json
 
-PROFILE_FILTER = {"A": "none", "B": "none", "C": "none"}
 # v5 起 B/C 的行抽样默认关闭。v4 的平台实测：C 的尾部保留抽样把 MAE 从 −2.07% 变成 +12.67%
 # （10 轮全部被拒、C 冻结在出厂模型），B 的 70% 抽样让隐藏集 RMSE 从 270.56 退化到 368.57。
 # 因此只保留"解析提速 + A 的轮次级早停"这两个无损改动；抽样实现留着，需要时改回 "hash_sample" /
@@ -57,9 +52,22 @@ RUL_BAND = {
     "B": {"high_quantile": 0.90, "high_weight": 0.5, "low_quantile": 0.30, "low_weight": 1.5},
 }
 
-# 单轮双种子：同一轮用 seed 与 seed+1 各训一遍，参数取平均后择优保存。
-# 目的是压住"换个种子就换结论"的方差，成本是本轮训练时间 ×2（不含物化与平台测样）。
+# 单轮多种子：同一轮用 seed..seed+N-1 各训一遍，参数取平均后与各单跑一起择优保存。
+# 压住"换个种子就换结论"的方差；成本 ≈ 本轮训练时间 ×N（不含物化与平台测样）。
+SEED_COUNT = {"A": 2, "B": 4, "C": 3}
 DUAL_SEED = ("A", "B", "C")
+
+# 第 1 轮把隐层加宽到该宽度：新增列/行全零，扩容前后对同一输入的输出逐位相同，
+# 因此仍然是从父检查点续训（只是多了一组当前不起作用的单元）。
+WIDEN_HIDDEN = {"B": 64, "C": 64}
+
+# 事后线性标定：predict 前套 y ≈ a·pred + b。v8 只做了截距（offset），斜率是缺的那一半。
+AFFINE_RANGE = (0.6, 1.15)
+AFFINE_MIN_GAIN = 0.002
+
+# 推理期 TTA：对输入加 N 次小噪声取平均，噪声幅度按各特征标准差的比例。
+TTA_REPEATS = 4
+TTA_NOISE = 0.01
 
 # 训练集内留出（按物理单元整组留出），用于选最佳 epoch，避免"选 epoch"和"判采纳"都用同一份验证集。
 HOLDOUT_GROUPS = {"B": ("Bearing1_1",), "C": ("fd001",)}
@@ -122,7 +130,19 @@ def rul_weights(profile, targets, cap=None):
 
 
 def dual_seed(profile) -> bool:
-    return str(profile).upper() in DUAL_SEED
+    return str(profile).upper() in SEED_COUNT and SEED_COUNT[str(profile).upper()] > 1
+
+
+def seed_count(profile) -> int:
+    return int(SEED_COUNT.get(str(profile).upper(), 1))
+
+
+def widen_hidden(profile) -> int:
+    return int(WIDEN_HIDDEN.get(str(profile).upper(), 0))
+
+
+def affine_range():
+    return AFFINE_RANGE
 
 
 def holdout_groups(profile):
@@ -132,19 +152,8 @@ def holdout_groups(profile):
 def prior_tau(profile) -> float:
     return float(PRIOR_TAU.get(str(profile).upper(), 0.0))
 
-# dedup
-DEDUP_FIELDS = ("inputs",)
-# hash_sample
-HASH_KEEP_PERCENT = {"A": 100, "B": 70, "C": 100}
-# tail_stratified
-SAMPLE_RATIO = {"A": 1.0, "B": 1.0, "C": 0.35}
-TAIL_QUANTILE = 0.90
 # 末端 cooldown：最后一个 epoch 的学习率系数（train.py 使用）
 COOLDOWN_FACTOR = 0.3
-
-
-def filter_for(profile) -> str:
-    return PROFILE_FILTER.get(str(profile).upper(), "none")
 
 
 def abort_enabled(profile) -> bool:
@@ -168,87 +177,10 @@ def should_abort(direction, metric_before, metric_after, epochs_done):
     return gap < -ABORT_MARGIN, info
 
 
-def _quantile(values, q):
-    ordered = sorted(values)
-    if not ordered:
-        return 0.0
-    position = (len(ordered) - 1) * float(q)
-    low = int(position)
-    high = min(low + 1, len(ordered) - 1)
-    weight = position - low
-    return ordered[low] * (1.0 - weight) + ordered[high] * weight
-
-
-def _dedup(rows):
-    seen = set()
-    kept, dropped = [], 0
-    for row in rows:
-        signature = json.dumps({name: row.get(name) for name in DEDUP_FIELDS},
-                               sort_keys=True, ensure_ascii=False, default=str)
-        digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()
-        if digest in seen:
-            dropped += 1
-            continue
-        seen.add(digest)
-        kept.append(row)
-    return kept, {"strategy": "dedup", "dropped_duplicates": dropped}
-
-
-def _hash_sample(rows, percent):
-    if percent >= 100:
-        return list(rows), {"strategy": "hash_sample", "applied": False}
-    kept = []
-    for row in rows:
-        identity = str(row.get("id") or "")
-        bucket = int(hashlib.md5(identity.encode("utf-8")).hexdigest()[:8], 16) % 100
-        if bucket < percent:
-            kept.append(row)
-    return kept, {"strategy": "hash_sample", "applied": True, "keep_percent": percent}
-
-
-def _tail_stratified(rows, ratio, tail_quantile):
-    answers = []
-    for row in rows:
-        value = row.get("answer")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return list(rows), {"strategy": "tail_stratified", "applied": False,
-                                "reason": "non-numeric target"}
-        answers.append(float(value))
-    if ratio >= 1.0 or not answers:
-        return list(rows), {"strategy": "tail_stratified", "applied": False}
-    cut = _quantile(answers, tail_quantile)
-    tail = [row for row, value in zip(rows, answers) if value >= cut]
-    rest = [row for row, value in zip(rows, answers) if value < cut]
-    target = max(len(tail), int(round(len(rows) * ratio)))
-    keep_rest = target - len(tail)
-    if keep_rest >= len(rest) or keep_rest <= 0:
-        return list(rows), {"strategy": "tail_stratified", "applied": False,
-                            "reason": "tail covers target"}
-    # 确定性等距抽样：不依赖随机数，同输入必得同输出，便于复现与审计。
-    stride = len(rest) / float(keep_rest)
-    picked = [rest[int(index * stride)] for index in range(keep_rest)]
-    return picked + tail, {"strategy": "tail_stratified", "applied": True,
-                           "tail_quantile": tail_quantile, "tail_rows_kept": len(tail),
-                           "ratio": ratio}
-
-
 def filter_rows(profile, rows):
-    """按任务过滤训练行，返回 (rows, meta)。rows 是 id/inputs/answer 的字典型可迭代。"""
-    rows = list(rows)
-    before = len(rows)
-    name = filter_for(profile)
-    if not rows or name == "none":
-        return rows, {"strategy": name, "applied": False, "rows_before": before, "rows_after": before}
-    if name == "dedup":
-        kept, meta = _dedup(rows)
-    elif name == "hash_sample":
-        kept, meta = _hash_sample(rows, HASH_KEEP_PERCENT.get(str(profile).upper(), 100))
-    elif name == "tail_stratified":
-        kept, meta = _tail_stratified(rows, SAMPLE_RATIO.get(str(profile).upper(), 1.0), TAIL_QUANTILE)
-    else:
-        kept, meta = rows, {"strategy": name, "applied": False}
-    meta = {"rows_before": before, "rows_after": len(kept), **meta}
-    if not kept:
-        return rows, {"rows_before": before, "rows_after": before,
-                      "strategy": name, "applied": False, "reason": "filter emptied training set"}
-    return kept, meta
+    """训练行原样返回（v9 删除了 v4 的三种抽样实现，实测都伤质量）。
+
+    这里只保留统一的 meta 结构给报告用；行数由调用方的 write_jsonl 统计，
+    因此不再把整份数据实体化成 list，省掉 C 每轮约 170 MB 的峰值内存。
+    """
+    return rows, {"strategy": "none", "applied": False}

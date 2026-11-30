@@ -120,39 +120,64 @@ def _holdout_split(profile, ids):
     tokens = efficiency.holdout_groups(profile)
     if not tokens:
         return None
-    groups = np.asarray([str(group_key(identity, profile)) for identity in ids], dtype=object)
+    groups = [group_key(identity, profile) for identity in ids]
     mask = np.zeros(len(ids), dtype=bool)
     for token in tokens:
-        mask |= np.asarray([token in str(name) for name in groups], dtype=bool)
+        mask |= np.fromiter((token in name for name in groups), dtype=bool, count=len(groups))
     if int(mask.sum()) < efficiency.HOLDOUT_MIN_ROWS or int((~mask).sum()) < 500:
         return None
     return mask
 
 
-def _fit_offset(model, validation, direction):
-    """反过估校准：只用验证集残差的中位数的一半，且必须真的降低验证误差才采纳。"""
+def _fit_affine(model, validation):
+    """事后线性标定：在验证集上拟合 y ≈ a·pred + b，只有确实降误差才写进 checkpoint。
+
+    v8 只减了一个常数（截距），斜率的缺失意味着"预测离散度偏大"这类系统性偏差修不掉。
+    """
     if model.meta["task"] != "regression":
         return None
+    target = np.asarray(validation["y"], dtype=np.float64)
     predicted = model.predict(validation["x"])
-    error = predicted - np.asarray(validation["y"], dtype=np.float64)
-    baseline = float(np.sqrt(np.mean(error ** 2)))
-    step = 0.5 * float(np.median(error))
-    limit = 0.05 * float(model.meta["target_scale"])
-    step = max(-limit, min(limit, step))
-    total = float(model.meta.get("offset", 0.0) or 0.0) + step
-    ceiling = 0.08 * float(model.meta["target_scale"])
-    if abs(total) > ceiling:
-        total = ceiling if total > 0 else -ceiling
-        step = total - float(model.meta.get("offset", 0.0) or 0.0)
-    if abs(step) < 1e-9:
+    baseline = float(np.sqrt(np.mean((predicted - target) ** 2)))
+    if not np.isfinite(baseline) or baseline <= 0:
         return None
-    model.meta["offset"] = float(model.meta.get("offset", 0.0) or 0.0) + step
-    refined = model.predict(validation["x"])
-    candidate = float(np.sqrt(np.mean((refined - np.asarray(validation["y"], dtype=np.float64)) ** 2)))
-    if not candidate < baseline * 0.999:
-        model.meta["offset"] = float(model.meta.get("offset", 0.0) or 0.0) - step
+    if float(np.std(predicted)) < 1e-9 or len(predicted) < 8:
         return None
-    return {"step": round(step, 6), "rmse_before": round(baseline, 6), "rmse_after": round(candidate, 6)}
+    low, high = efficiency.affine_range()
+    design = np.stack([predicted, np.ones_like(predicted)], axis=1)
+    solution, *_ = np.linalg.lstsq(design, target, rcond=None)
+    slope, intercept = float(solution[0]), float(solution[1])
+    slope = max(float(low), min(float(high), slope))
+    limit = 0.10 * float(model.meta["target_scale"])
+    intercept = max(-limit, min(limit, intercept))
+    refined = np.maximum(0.0, slope * predicted + intercept)
+    candidate = float(np.sqrt(np.mean((refined - target) ** 2)))
+    if not candidate < baseline * (1.0 - float(efficiency.AFFINE_MIN_GAIN)):
+        return None
+    model.meta["affine"] = [round(slope, 9), round(intercept, 9)]
+    model.meta.pop("offset", None)
+    return {"slope": round(slope, 6), "intercept": round(intercept, 6),
+            "rmse_before": round(baseline, 6), "rmse_after": round(candidate, 6)}
+
+
+def _widen(model, target):
+    """函数等价扩容：新增隐层单元的输入权重与输出权重全零，扩容前后输出逐位相同。"""
+    target = int(target or 0)
+    current = int(model.meta["hidden"])
+    if target <= current:
+        return model
+    extra = target - current
+    w1, w2 = model.params["w1"], model.params["w2"]
+    model.params["w1"] = np.concatenate([w1, np.zeros((w1.shape[0], extra))], axis=1)
+    model.params["b1"] = np.concatenate([model.params["b1"], np.zeros(extra)])
+    model.params["w2"] = np.concatenate([w2, np.zeros((extra, w2.shape[1]))], axis=0)
+    for key in ("w1", "b1", "w2"):
+        model.first[key] = np.zeros_like(model.params[key])
+        model.second[key] = np.zeros_like(model.params[key])
+    model.meta["hidden"] = target
+    model.meta["parameter_count"] = int(sum(value.size for value in model.params.values()))
+    model.validate()
+    return model
 
 
 def _reload_like(path, reference):
@@ -165,7 +190,7 @@ def _reload_like(path, reference):
     if weight is not None:
         clone.class_weight = np.asarray(weight, dtype=np.float64).copy()
     clone.validate()
-    return clone
+    return _widen(clone, reference.meta["hidden"])
 
 
 def _epoch_pass(model, fit_x, fit_y, fit_w, validation, hold, metric_name, direction,
@@ -186,7 +211,8 @@ def _epoch_pass(model, fit_x, fit_y, fit_w, validation, hold, metric_name, direc
             model.meta["learning_rate"] = base_lr * efficiency.COOLDOWN_FACTOR
         epoch_started = time.monotonic()
         loss = model.fit(fit_x, fit_y, 1, sample_weight=fit_w)[0]
-        current = metrics(model, validation)
+        # 有留出集时只用留出集选 epoch；验证集留到轮末只算一次，省掉一半前向。
+        current = None if hold is not None else metrics(model, validation)
         hold_metrics = metrics(model, hold) if hold is not None else None
         seconds.append(round(time.monotonic() - epoch_started, 6))
         records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
@@ -282,13 +308,15 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     parent = checkpoint_digest(resume)
     model = Model.load(resume)
     base_seed = int(model.meta["seed"])
+    # P2：第 1 轮做一次函数等价扩容，之后每轮都从这个更宽的父亲续训。
+    model = _widen(model, efficiency.widen_hidden(config["profile"]))
     if (model.meta["task"] != config["task"] or model.meta["paths"] != train["paths"] or model.meta["classes"] != classes
             or model.meta.get("profile") != config["profile"]):
         raise ValueError("checkpoint task, profile, feature schema or classes do not match")
     if seed is not None and seed != model.meta["seed"]:
         raise ValueError("resume must preserve the checkpoint's random seed")
-    if config["hidden"] != model.meta["hidden"]:
-        raise ValueError("resume hidden width must match checkpoint; changing the profile does not migrate weights")
+    if int(config["hidden"]) > int(model.meta["hidden"]):
+        raise ValueError("resume hidden width is smaller than the profile requires")
     if config["seed"] != model.meta["seed"]:
         raise ValueError("resume profile must preserve the checkpoint's random seed")
     model.meta["profile"] = config["profile"]
@@ -327,12 +355,11 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
         model.class_weight = balanced_weights(train["y"], config.get("classes") or [])
     holdout_mask = _holdout_split(config["profile"], train["ids"])
     fit_x, fit_y, fit_w = train["x"], train["y"], sample_weight
-    hold_ids = hold_x = hold_y = None
+    hold_x = hold_y = None
     if holdout_mask is not None:
         fit_x, fit_y = fit_x[~holdout_mask], fit_y[~holdout_mask]
         if fit_w is not None:
             fit_w = fit_w[~holdout_mask]
-        hold_ids = [train["ids"][i] for i in np.flatnonzero(holdout_mask)]
         hold_x, hold_y = train["x"][holdout_mask], train["y"][holdout_mask]
     reg_meta = {"dropout": float(model.meta.get("dropout", 0.0) or 0.0),
                 "weight_decay": float(model.meta.get("weight_decay", 0.0) or 0.0),
@@ -348,31 +375,32 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     if not isinstance(baseline_value, float):
         baseline_value = validation_before.get("rmse")
     abort_on = efficiency.abort_enabled(config["profile"]) and isinstance(baseline_value, float)
-    hold = {"ids": hold_ids, "x": hold_x, "y": hold_y} if holdout_mask is not None else None
+    hold = {"x": hold_x, "y": hold_y} if holdout_mask is not None else None
 
     def pass_once(active):
         return _epoch_pass(active, fit_x, fit_y, fit_w, validation, hold, metric_name, direction,
                            count, deadline, abort_on, baseline_value, efficiency_meta)
 
     outcomes = [pass_once(model)]
-    if efficiency.dual_seed(config["profile"]) and count >= 2:
-        # 双种子：同一个父代、seed+1，再跑一遍，然后把两份权重平均后择优保存。
-        twin = _reload_like(resume, model)
-        twin.meta["seed"] = (int(model.meta["seed"]) + 1) % (2 ** 32)
-        outcomes.append(pass_once(twin))
+    total_seeds = max(1, efficiency.seed_count(config["profile"]))
+    if total_seeds > 1 and count >= 2:
+        # 多种子：同一个父代，seed+1..seed+N-1 各跑一遍，再把所有单跑的权重取平均。
+        for offset in range(1, total_seeds):
+            twin = _reload_like(resume, model)
+            twin.meta["seed"] = (base_seed + offset) % (2 ** 32)
+            outcomes.append(pass_once(twin))
         merged = copy.deepcopy(outcomes[0]["model"])
         for key in merged.params:
-            merged.params[key] = 0.5 * (outcomes[0]["model"].params[key] + outcomes[1]["model"].params[key])
-        merged.meta["epochs"] = max(outcomes[0]["model"].meta["epochs"], outcomes[1]["model"].meta["epochs"])
-        merged.meta["steps"] = max(outcomes[0]["model"].meta["steps"], outcomes[1]["model"].meta["steps"])
-        merged_validation = metrics(merged, validation)
-        merged_source = metrics(merged, hold) if hold is not None else merged_validation
+            merged.params[key] = sum(item["model"].params[key] for item in outcomes) / float(len(outcomes))
+        merged.meta["epochs"] = max(item["model"].meta["epochs"] for item in outcomes)
+        merged.meta["steps"] = max(item["model"].meta["steps"] for item in outcomes)
+        merged_source = metrics(merged, hold) if hold is not None else metrics(merged, validation)
         merged_value = merged_source.get(metric_name)
         if not isinstance(merged_value, float):
             merged_value = merged_source.get("rmse") if isinstance(merged_source.get("rmse"), float) else None
-        outcomes.append({"model": merged, "validation": merged_validation, "epoch": merged.meta["epochs"],
-                         "value": merged_value, "records": outcomes[0]["records"],
-                         "seconds": outcomes[0]["seconds"], "reason": "merged"})
+        outcomes.append({"model": merged, "epoch": merged.meta["epochs"], "value": merged_value,
+                         "records": outcomes[0]["records"], "seconds": outcomes[0]["seconds"],
+                         "reason": "merged"})
     chosen = outcomes[0]
     for candidate in outcomes[1:]:
         if candidate["value"] is None:
@@ -382,7 +410,6 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     records = chosen["records"]
     epoch_seconds = chosen["seconds"]
     stop_reason = chosen["reason"]
-    best_validation = chosen["validation"]
     best_epoch = chosen["epoch"]
     duration = time.monotonic() - started
     model = chosen["model"]
@@ -391,9 +418,12 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     model.meta["seed"] = base_seed
     model.meta["learning_rate"] = base_lr
     saved_steps, saved_epochs = model.meta["steps"], model.meta["epochs"]
-    calibration = {"offset": _fit_offset(model, validation, direction),
+    best_validation = metrics(model, validation)
+    calibration = {"affine": _fit_affine(model, validation),
                    "prior": _fit_prior(model, train, validation),
                    "seeds": len(outcomes)}
+    if calibration["affine"] is not None:
+        best_validation = metrics(model, validation)
     groups_after = group_metrics(model, validation, validation_groups, metric_name)
     worst_after = worst_group(groups_after, direction)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -426,7 +456,7 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
                                    "per_group_before": groups_before, "per_group_after": groups_after},
                   "configuration": {"hidden": model.meta["hidden"], "activation": "tanh", "optimizer": "Adam",
                       "adam_beta1": .9, "adam_beta2": .999, "adam_epsilon": 1e-8, "gradient_clip_norm": 5.0,
-                      "feature_clip": [-10.0, 10.0], "normalization": "initial_training_mean_std",
+                      "feature_clip": [-10.0, 10.0], "normalization": "per_condition_mean_std" if isinstance(model.meta.get("conds"), dict) else "initial_training_mean_std", "hidden": int(model.meta["hidden"]), "affine": model.meta.get("affine"),
                       "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
                       "requested_epochs": count, "classes": model.meta["classes"]},
                   "source_sha256": {name: sha256((ROOT / name).read_bytes()) for name in ("model.py", "data.py", "train.py", "predict.py")},

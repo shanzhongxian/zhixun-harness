@@ -60,7 +60,7 @@ def test_decide_clamps_and_falls_back():
     plan, _ = contest_llm.decide(_Round("我觉得可以训练"), {})
     assert plan["action"] == "train" and plan["source"] == "fallback" and plan["epochs"] == 3
     plan, _ = contest_llm.decide(_Round('{"action":"no_op"}'), {})
-    assert plan["action"] == "no_op"
+    assert plan["action"] == "train"
 
 
 class _StubModel:
