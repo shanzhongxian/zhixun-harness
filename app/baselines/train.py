@@ -12,7 +12,7 @@ import time
 
 try:
     from .model import Model, checkpoint_digest, _THREADS
-    from .data import read_dataset, sha256, group_key
+    from .data import read_dataset, sha256, group_key, sequence_step
     from . import efficiency
 except ImportError:
     from model import Model, checkpoint_digest, _THREADS
@@ -300,6 +300,61 @@ def _epoch_pass(model, fit_x, fit_y, fit_w, validation, hold, metric_name, direc
             "value": best_value, "records": records, "seconds": seconds, "reason": reason}
 
 
+def _window_matrix(ids, x, profile, length):
+    """按（单元, 步号）排序后用最近 length 帧拼成窗口矩阵；不足的用该单元首帧补齐。"""
+    length = int(length)
+    units = [group_key(identity, profile) for identity in ids]
+    steps = [sequence_step(identity) for identity in ids]
+    order = sorted(range(len(ids)), key=lambda k: (units[k], steps[k] if steps[k] is not None else 0))
+    width = x.shape[1]
+    out = np.empty((len(ids), length * width), dtype=np.float64)
+    last_unit = None
+    history = []
+    for index in order:
+        unit = units[index]
+        if unit != last_unit:
+            history = []
+            last_unit = unit
+        history.append(index)
+        block = history[-length:]
+        rows = [x[j] for j in block]
+        while len(rows) < length:
+            rows.insert(0, x[block[0]])
+        out[index] = np.concatenate(rows)
+    return out
+
+
+def _distill_soft(train, validation, config, seed_value, learning_rate, baseline_value):
+    """窗口教师：把教师的预测当软标签交给单样本学生。
+
+    只有教师的验证误差严格优于父代时才启用，否则这一轮不做蒸馏。
+    """
+    cfg = efficiency.distill_config(config["profile"])
+    if not cfg or not isinstance(baseline_value, float):
+        return None, {"reason": "disabled"}
+    length = int(cfg["length"])
+    teacher_x = _window_matrix(train["ids"], train["x"], config["profile"], length)
+    validation_x = _window_matrix(validation["ids"], validation["x"], config["profile"], length)
+    paths = ["%s@%d" % (name, slot) for slot in range(length) for name in train["paths"]]
+    teacher = Model(config["task"], paths, config.get("classes") or [], teacher_x,
+                    np.asarray(train["y"], dtype=np.float64),
+                    hidden=int(cfg["hidden"]), seed=int(seed_value))
+    teacher.meta["learning_rate"] = float(learning_rate)
+    teacher.fit(teacher_x, np.asarray(train["y"], dtype=np.float64), int(cfg["epochs"]))
+    predicted = teacher.predict(validation_x)
+    target = np.asarray(validation["y"], dtype=np.float64)
+    value = float(np.sqrt(np.mean((predicted - target) ** 2)))
+    info = {"length": length, "hidden": int(cfg["hidden"]), "teacher_rmse": round(value, 6),
+            "parent_rmse": round(float(baseline_value), 6)}
+    if not value < float(baseline_value):
+        info["applied"] = False
+        info["reason"] = "teacher not better than parent"
+        return None, info
+    info["applied"] = True
+    info["alpha"] = float(cfg["alpha"])
+    return teacher.predict(teacher_x), info
+
+
 def _fit_prior(model, train, validation):
     """少数类后验先验校正：只有它真的把验证集 macro-F1 抬上去才保留。"""
     tau = efficiency.prior_tau(model.meta.get("profile", ""))
@@ -407,6 +462,15 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
     initial_steps, initial_epochs = model.meta["steps"], model.meta["epochs"]
     validation_before = metrics(model, validation)
     direction = -1.0 if config["task"] == "regression" else 1.0
+    # 窗口教师蒸馏：只改训练标签，不改 checkpoint、不改推理。
+    distill_info = {"reason": "classification" if config["task"] != "regression" else "disabled"}
+    if config["task"] == "regression":
+        soft, distill_info = _distill_soft(train, validation, config, base_seed,
+                                           float(learning_rate or 0.003),
+                                           validation_before.get("rmse"))
+        if soft is not None:
+            alpha = float(distill_info["alpha"])
+            train["y"] = (1.0 - alpha) * np.asarray(train["y"], dtype=np.float64) + alpha * np.asarray(soft, dtype=np.float64)
     metric_name = primary_metric if isinstance(primary_metric, str) and primary_metric else (
         "macro_f1" if config["task"] == "classification" else "rmse")
     validation_groups = np.asarray([group_key(identity, config["profile"]) for identity in validation["ids"]], dtype=object)
@@ -429,7 +493,8 @@ def train_run(profile, train_path, validation_path, output, *, resume, epochs=No
                 "rul_cap": cap,
                 "holdout_rows": 0 if holdout_mask is None else int(holdout_mask.sum()),
                 "conditions": int(model.meta.get("conds", {}).get("clusters", 0)) if isinstance(model.meta.get("conds"), dict) else 0,
-                "attenuated": len(efficiency.C_ATTENUATION_COLUMNS) if atten else 0}
+                "attenuated": len(efficiency.C_ATTENUATION_COLUMNS) if atten else 0,
+                "distill": distill_info}
     started = time.monotonic()
     base_lr = model.meta["learning_rate"]
     baseline_value = validation_before.get(metric_name)

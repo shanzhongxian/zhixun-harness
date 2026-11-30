@@ -28,6 +28,15 @@ def group_key(identity, profile=""):
     return stripped or str(identity)
 
 
+_STEP_PATTERN = re.compile(r"_([cs])(\d+)$")
+
+
+def sequence_step(identity):
+    """从样本 id 取序列步号（轴承 s000123 / 发动机 c00012）；取不到返回 None。"""
+    match = _STEP_PATTERN.search(str(identity))
+    return int(match.group(2)) if match else None
+
+
 def sha256(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 

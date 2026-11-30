@@ -65,6 +65,11 @@ WIDEN_HIDDEN = {"B": 64, "C": 96}
 AFFINE_RANGE = (0.6, 1.15)
 AFFINE_MIN_GAIN = 0.002
 
+# 窗口教师 + 蒸馏：训练期用最近 T 帧的窗口训一个教师，把教师的预测当软标签，
+# 蒸馏到单样本学生上。推理仍然只吃一行，因此没有任何协议风险。
+DISTILL = {"B": {"length": 4, "hidden": 64, "epochs": 2, "alpha": 0.5},
+           "C": {"length": 4, "hidden": 64, "epochs": 2, "alpha": 0.5}}
+
 # 推理期 TTA：对输入加 N 次小噪声取平均，噪声幅度按各特征标准差的比例。
 TTA_REPEATS = 4
 TTA_NOISE = 0.01
@@ -155,6 +160,10 @@ def holdout_groups(profile, rotation=0):
     if len(tokens) <= 1:
         return tokens
     return (tokens[int(rotation) % len(tokens)],)
+
+
+def distill_config(profile):
+    return dict(DISTILL.get(str(profile).upper(), {}) or {})
 
 
 def affine_per_cluster(profile) -> bool:
